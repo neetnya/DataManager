@@ -1,4 +1,4 @@
-import { html, useCallback, useEffect, useState } from "../lib/html.js";
+import { html, useCallback, useEffect, useRef, useState } from "../lib/html.js";
 import { listen, openDialog } from "../lib/tauri.js";
 import {
   Download,
@@ -17,15 +17,26 @@ export function BackupPanel({
   onCsvImported,
   onConfirm,
   onAlert,
+  onBusyChange,
 }) {
   const [webdav, setWebdav] = useState(config.webdav);
   const [backup, setBackup] = useState(config.backup);
+  const [keepCountText, setKeepCountText] = useState(String(config.backup.keep_count ?? 0));
   const [localList, setLocalList] = useState([]);
   const [remoteList, setRemoteList] = useState([]);
   const [busy, setBusy] = useState(false);
   const [transferring, setTransferring] = useState(false);
   const [progress, setProgress] = useState(null);
   const [status, setStatus] = useState(null);
+  const activeOpRef = useRef(null);
+  const onBusyChangeRef = useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
+
+  useEffect(() => {
+    onBusyChangeRef.current?.(busy || transferring);
+  }, [busy, transferring]);
+
+  useEffect(() => () => onBusyChangeRef.current?.(false), []);
 
   useEffect(() => {
     setWebdav(config.webdav);
@@ -39,6 +50,7 @@ export function BackupPanel({
 
   useEffect(() => {
     setBackup(config.backup);
+    setKeepCountText(String(config.backup.keep_count ?? 0));
   }, [config.backup.keep_count]);
 
   const refreshLocal = useCallback(async () => {
@@ -58,7 +70,9 @@ export function BackupPanel({
     let disposed = false;
     let unlisten = null;
     void listen("webdav-progress", (event) => {
-      setProgress(event.payload);
+      const payload = event.payload;
+      if (!activeOpRef.current || payload?.op !== activeOpRef.current) return;
+      setProgress(payload);
     })
       .then((fn) => {
         if (disposed) {
@@ -79,7 +93,7 @@ export function BackupPanel({
       const saved = await api.saveBackupWebDavConfig(nextWebdav, nextBackup);
       onConfigSaved(saved);
       if (!silent) {
-        setStatus({ kind: "ok", text: "备份配置已保存。" });
+        setStatus({ kind: "ok", text: "备份配置已保存（立即生效）。" });
       }
       return true;
     } catch (err) {
@@ -89,9 +103,14 @@ export function BackupPanel({
   };
 
   const handleSaveKeepCount = async () => {
-    if (backup.keep_count === config.backup.keep_count) return true;
+    const parsed = Number.parseInt(keepCountText.trim(), 10);
+    const clamped = Number.isFinite(parsed) ? Math.min(999, Math.max(0, parsed)) : 0;
+    setKeepCountText(String(clamped));
+    const nextBackup = { keep_count: clamped };
+    setBackup(nextBackup);
+    if (clamped === config.backup.keep_count) return true;
     // 仅保存保留份数，避免把未确认的 WebDAV 草稿静默写入磁盘
-    return saveConfigPair(config.webdav, backup, true);
+    return saveConfigPair(config.webdav, nextBackup, true);
   };
 
   const handleImportCsv = async () => {
@@ -202,6 +221,7 @@ export function BackupPanel({
   };
 
   const handleWebDavUpload = async () => {
+    activeOpRef.current = "upload";
     setTransferring(true);
     setProgress({ op: "upload", transferred: 0, total: null, file_name: "" });
     setStatus(null);
@@ -218,6 +238,7 @@ export function BackupPanel({
     } catch (err) {
       onAlert("上传失败", errorMessage(err));
     } finally {
+      activeOpRef.current = null;
       setTransferring(false);
       setProgress(null);
     }
@@ -232,11 +253,13 @@ export function BackupPanel({
       true,
     );
     if (!ok) return;
+    activeOpRef.current = "download";
     setTransferring(true);
     setProgress({ op: "download", transferred: 0, total: null, file_name: remoteName });
     try {
       await api.webdavRestore(webdav, remoteName);
     } catch (err) {
+      activeOpRef.current = null;
       setTransferring(false);
       setProgress(null);
       onAlert("恢复失败", errorMessage(err));
@@ -290,17 +313,21 @@ export function BackupPanel({
               class="form-label"
               style=${{ display: "inline-flex", alignItems: "center", gap: 6 }}
             >
-              保留份数
+              保留份数（立即生效）
               <input
                 type="number"
                 min=${0}
                 max=${999}
                 class="prio-input"
                 style=${{ width: 58 }}
-                value=${backup.keep_count}
+                value=${keepCountText}
                 onInput=${(e) => {
                   const raw = e.currentTarget.value;
-                  setBackup({ keep_count: Math.max(0, Number.parseInt(raw || "0", 10) || 0) });
+                  setKeepCountText(raw);
+                  const parsed = Number.parseInt(raw, 10);
+                  if (Number.isFinite(parsed)) {
+                    setBackup({ keep_count: Math.min(999, Math.max(0, parsed)) });
+                  }
                 }}
                 onBlur=${() => void handleSaveKeepCount()}
               />
@@ -395,7 +422,7 @@ export function BackupPanel({
             disabled=${disabled}
             onClick=${() => void saveConfigPair(webdav, backup, false)}
           >
-            保存配置
+            保存配置（立即生效）
           </button>
         </div>
 

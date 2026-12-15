@@ -14,6 +14,15 @@ import {
 import { DEFAULT_GRID_CONFIG, api, columnDisplayName, errorMessage } from "../lib/api.js";
 import { BackupPanel } from "./BackupPanel.js";
 import { ConfirmDialog, InputDialog } from "./Dialogs.js";
+import { useModalStack } from "../lib/modalStack.js";
+
+function clampFontSize(v) {
+  return Number.isFinite(v) ? Math.min(36, Math.max(9, v)) : DEFAULT_GRID_CONFIG.font_size;
+}
+
+function clampRowHeight(v) {
+  return Number.isFinite(v) ? Math.min(96, Math.max(20, v)) : DEFAULT_GRID_CONFIG.row_height;
+}
 
 function toColumnUpdate(col, ordinal) {
   return {
@@ -55,17 +64,26 @@ export function SettingsModal({
   const themeSelectRef = useRef(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [backupBusy, setBackupBusy] = useState(false);
   const [tables, setTables] = useState([]);
   const [selectedTableId, setSelectedTableId] = useState(initialTableId);
   const [importedTableId, setImportedTableId] = useState(null);
   const [config, setConfig] = useState(null);
   const [initialGrid, setInitialGrid] = useState(DEFAULT_GRID_CONFIG);
   const [gridDraft, setGridDraft] = useState(DEFAULT_GRID_CONFIG);
+  const [fontSizeInput, setFontSizeInput] = useState(String(DEFAULT_GRID_CONFIG.font_size));
+  const [rowHeightInput, setRowHeightInput] = useState(String(DEFAULT_GRID_CONFIG.row_height));
+  const [prioDrafts, setPrioDrafts] = useState({});
   const [schemaDirty, setSchemaDirty] = useState(false);
   const [confirmState, setConfirmState] = useState(null);
   const [inputState, setInputState] = useState(null);
 
   const startedRef = useRef(false);
+  const closingRef = useRef(false);
+  const previewTimerRef = useRef(null);
+  const confirmQueueRef = useRef([]);
+  const confirmActiveRef = useRef(null);
+  const confirmIdRef = useRef(0);
 
   useEffect(() => {
     if (!themeMenuOpen) return;
@@ -74,7 +92,12 @@ export function SettingsModal({
       setThemeMenuOpen(false);
     };
     const onKey = (e) => {
-      if (e.key === "Escape") setThemeMenuOpen(false);
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setThemeMenuOpen(false);
+      }
     };
     window.addEventListener("mousedown", onDown, true);
     window.addEventListener("keydown", onKey, true);
@@ -83,6 +106,12 @@ export function SettingsModal({
       window.removeEventListener("keydown", onKey, true);
     };
   }, [themeMenuOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (previewTimerRef.current !== null) window.clearTimeout(previewTimerRef.current);
+    };
+  }, []);
   const tablesRef = useRef(tables);
   tablesRef.current = tables;
   const gridDraftRef = useRef(gridDraft);
@@ -92,13 +121,25 @@ export function SettingsModal({
   const promptActions = useCallback(
     (title, message, actions) =>
       new Promise((resolve) => {
-        setConfirmState((prev) => {
-          if (prev) prev.resolve("cancel");
-          return { title, message, actions, resolve };
-        });
+        const item = { id: ++confirmIdRef.current, title, message, actions, resolve };
+        if (confirmActiveRef.current) {
+          confirmQueueRef.current.push(item);
+        } else {
+          confirmActiveRef.current = item;
+          setConfirmState(item);
+        }
       }),
     [],
   );
+
+  const closeConfirm = useCallback((actionId) => {
+    const cur = confirmActiveRef.current;
+    if (!cur) return;
+    const next = confirmQueueRef.current.shift() ?? null;
+    confirmActiveRef.current = next;
+    setConfirmState(next);
+    cur.resolve(actionId);
+  }, []);
 
   const showAlert = useCallback(
     (title, message) => {
@@ -129,6 +170,8 @@ export function SettingsModal({
         setConfig(payload.config);
         setInitialGrid(payload.config.grid);
         setGridDraft(payload.config.grid);
+        setFontSizeInput(String(payload.config.grid.font_size));
+        setRowHeightInput(String(payload.config.grid.row_height));
         gridDraftRef.current = payload.config.grid;
         setSelectedTableId((prev) =>
           prev !== null && payload.tables.some((t) => t.id === prev)
@@ -145,7 +188,12 @@ export function SettingsModal({
           void api
             .rollbackSettingsSession()
             .then(onClosedWithoutSave)
-            .catch(() => undefined);
+            .catch(() => {
+              onClosedWithoutSave({
+                tables: tablesRef.current,
+                config: { grid: gridDraftRef.current },
+              });
+            });
         });
       });
   }, [onClosedWithoutSave, promptActions]);
@@ -166,39 +214,85 @@ export function SettingsModal({
   const gridDirty = useMemo(() => !sameGrid(gridDraft, initialGrid), [gridDraft, initialGrid]);
   const isDirty = schemaDirty || gridDirty;
 
-  const updateGridDraft = (patch) => {
+  const schedulePreviewGrid = useCallback(
+    (next) => {
+      if (previewTimerRef.current !== null) window.clearTimeout(previewTimerRef.current);
+      previewTimerRef.current = window.setTimeout(() => {
+        previewTimerRef.current = null;
+        onPreviewGrid({
+          ...next,
+          font_size: clampFontSize(next.font_size),
+          row_height: clampRowHeight(next.row_height),
+        });
+      }, 60);
+    },
+    [onPreviewGrid],
+  );
+
+  const updateGridDraft = (patch, immediate = false) => {
     const next = { ...gridDraftRef.current, ...patch };
     gridDraftRef.current = next;
     setGridDraft(next);
-    onPreviewGrid(next);
+    if (immediate) {
+      if (previewTimerRef.current !== null) {
+        window.clearTimeout(previewTimerRef.current);
+        previewTimerRef.current = null;
+      }
+      onPreviewGrid({
+        ...next,
+        font_size: clampFontSize(next.font_size),
+        row_height: clampRowHeight(next.row_height),
+      });
+    } else {
+      schedulePreviewGrid(next);
+    }
   };
 
   const handleSave = useCallback(async () => {
-    if (saving) return;
+    if (saving || backupBusy || closingRef.current) return;
     setSaving(true);
     try {
       await colPersistQueueRef.current;
-      const payload = await api.commitSettingsSession(gridDraftRef.current);
+      const sanitizedGrid = {
+        ...gridDraftRef.current,
+        font_size: clampFontSize(gridDraftRef.current.font_size),
+        row_height: clampRowHeight(gridDraftRef.current.row_height),
+      };
+      gridDraftRef.current = sanitizedGrid;
+      setGridDraft(sanitizedGrid);
+      const payload = await api.commitSettingsSession(sanitizedGrid);
+      closingRef.current = true;
       onCommitted(payload, importedTableId ?? selectedTableId);
     } catch (err) {
       setSaving(false);
       showAlert("无法保存", errorMessage(err));
     }
-  }, [importedTableId, onCommitted, saving, selectedTableId, showAlert]);
+  }, [backupBusy, importedTableId, onCommitted, saving, selectedTableId, showAlert]);
 
   const discardAndClose = useCallback(async () => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    if (previewTimerRef.current !== null) {
+      window.clearTimeout(previewTimerRef.current);
+      previewTimerRef.current = null;
+    }
     try {
       await colPersistQueueRef.current;
       const payload = await api.rollbackSettingsSession();
       onPreviewGrid(payload.config.grid);
       onClosedWithoutSave(payload);
     } catch (err) {
+      closingRef.current = false;
       showAlert("回滚失败", errorMessage(err));
     }
   }, [onClosedWithoutSave, onPreviewGrid, showAlert]);
 
   const requestClose = useCallback(async () => {
-    if (saving || confirmState || inputState) return;
+    if (themeMenuOpen) {
+      setThemeMenuOpen(false);
+      return;
+    }
+    if (saving || backupBusy || closingRef.current || confirmState || inputState) return;
     if (!isDirty) {
       await discardAndClose();
       return;
@@ -213,18 +307,19 @@ export function SettingsModal({
     } else if (choice === "discard") {
       await discardAndClose();
     }
-  }, [confirmState, discardAndClose, handleSave, inputState, isDirty, promptActions, saving]);
+  }, [
+    backupBusy,
+    confirmState,
+    discardAndClose,
+    handleSave,
+    inputState,
+    isDirty,
+    promptActions,
+    saving,
+    themeMenuOpen,
+  ]);
 
-  useEffect(() => {
-    const onKey = (e) => {
-      if (e.key === "Escape" && !confirmState && !inputState) {
-        e.stopPropagation();
-        void requestClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [confirmState, inputState, requestClose]);
+  useModalStack({ close: () => void requestClose() });
 
   const activeTable = useMemo(
     () => tables.find((t) => t.id === selectedTableId) ?? null,
@@ -334,15 +429,21 @@ export function SettingsModal({
     tablesRef.current = nextTables;
     setTables(nextTables);
 
-    colPersistQueueRef.current = colPersistQueueRef.current.then(async () => {
-      try {
-        await api.updateColumns(tableId, updates);
-        setSchemaDirty(true);
-      } catch (err) {
-        await reloadTables(tableId);
-        showAlert("更新列配置失败", errorMessage(err));
-      }
-    });
+    colPersistQueueRef.current = colPersistQueueRef.current
+      .then(async () => {
+        try {
+          await api.updateColumns(tableId, updates);
+          setSchemaDirty(true);
+        } catch (err) {
+          try {
+            await reloadTables(tableId);
+          } catch {
+            // 避免刷新失败导致持久化队列永久 rejected
+          }
+          showAlert("更新列配置失败", errorMessage(err));
+        }
+      })
+      .catch(() => undefined);
   };
 
   const handleToggleColumnFlag = (colIndex, flag, checked) => {
@@ -360,11 +461,19 @@ export function SettingsModal({
     persistColumns(current.id, nextCols);
   };
 
-  const handleChangeSortPrio = (colIndex, raw) => {
+  const commitSortPrio = (colId, colIndex, raw) => {
+    setPrioDrafts((prev) => {
+      if (!(colId in prev)) return prev;
+      const next = { ...prev };
+      delete next[colId];
+      return next;
+    });
     const current = tablesRef.current.find((t) => t.id === selectedTableId);
-    if (!current) return;
-    const prio = Number.parseInt(raw || "0", 10);
-    const safePrio = Number.isFinite(prio) ? Math.max(0, prio) : 0;
+    if (!current || !current.columns[colIndex]) return;
+    const trimmed = String(raw ?? "").trim();
+    const prio = trimmed === "" ? 0 : Number.parseInt(trimmed, 10);
+    const safePrio = Number.isFinite(prio) ? Math.max(0, prio) : current.columns[colIndex].sort_prio;
+    if (safePrio === current.columns[colIndex].sort_prio) return;
     const nextCols = current.columns.map((c, idx) =>
       idx === colIndex ? { ...c, sort_prio: safePrio } : c,
     );
@@ -646,10 +755,19 @@ export function SettingsModal({
                                                 type="number"
                                                 min=${0}
                                                 class="prio-input"
-                                                value=${col.sort_prio}
+                                                value=${col.id in prioDrafts ? prioDrafts[col.id] : col.sort_prio}
                                                 disabled=${!col.is_sort}
-                                                onInput=${(e) =>
-                                                  handleChangeSortPrio(idx, e.currentTarget.value)}
+                                                onInput=${(e) => {
+                                                  const v = e.currentTarget.value;
+                                                  setPrioDrafts((prev) => ({ ...prev, [col.id]: v }));
+                                                }}
+                                                onBlur=${(e) =>
+                                                  commitSortPrio(col.id, idx, e.currentTarget.value)}
+                                                onKeyDown=${(e) => {
+                                                  if (e.key === "Enter") {
+                                                    e.currentTarget.blur();
+                                                  }
+                                                }}
                                               />
                                             </td>
                                             <td>
@@ -722,6 +840,7 @@ export function SettingsModal({
                         }}
                         onConfirm=${showConfirm}
                         onAlert=${showAlert}
+                        onBusyChange=${setBackupBusy}
                       />
                     </div>
 
@@ -736,7 +855,11 @@ export function SettingsModal({
                           <button
                             type="button"
                             class="btn btn-sm"
-                            onClick=${() => updateGridDraft({ ...DEFAULT_GRID_CONFIG })}
+                            onClick=${() => {
+                              setFontSizeInput(String(DEFAULT_GRID_CONFIG.font_size));
+                              setRowHeightInput(String(DEFAULT_GRID_CONFIG.row_height));
+                              updateGridDraft({ ...DEFAULT_GRID_CONFIG }, true);
+                            }}
                           >
                             恢复默认外观
                           </button>
@@ -768,7 +891,7 @@ export function SettingsModal({
                                         type="button"
                                         class=${`combo-item ${selected ? "selected" : ""}`}
                                         onClick=${() => {
-                                          updateGridDraft({ theme: opt.value });
+                                          updateGridDraft({ theme: opt.value }, true);
                                           setThemeMenuOpen(false);
                                         }}
                                       >
@@ -797,10 +920,19 @@ export function SettingsModal({
                               min=${9}
                               max=${36}
                               class="input"
-                              value=${gridDraft.font_size}
+                              value=${fontSizeInput}
                               onInput=${(e) => {
-                                const v = Number(e.currentTarget.value);
+                                const raw = e.currentTarget.value;
+                                setFontSizeInput(raw);
+                                if (raw.trim() === "") return;
+                                const v = Number(raw);
                                 if (Number.isFinite(v)) updateGridDraft({ font_size: v });
+                              }}
+                              onBlur=${() => {
+                                const v = fontSizeInput.trim() === "" ? DEFAULT_GRID_CONFIG.font_size : Number(fontSizeInput);
+                                const clamped = clampFontSize(v);
+                                setFontSizeInput(String(clamped));
+                                updateGridDraft({ font_size: clamped }, true);
                               }}
                             />
                           </div>
@@ -811,10 +943,19 @@ export function SettingsModal({
                               min=${20}
                               max=${96}
                               class="input"
-                              value=${gridDraft.row_height}
+                              value=${rowHeightInput}
                               onInput=${(e) => {
-                                const v = Number(e.currentTarget.value);
+                                const raw = e.currentTarget.value;
+                                setRowHeightInput(raw);
+                                if (raw.trim() === "") return;
+                                const v = Number(raw);
                                 if (Number.isFinite(v)) updateGridDraft({ row_height: v });
+                              }}
+                              onBlur=${() => {
+                                const v = rowHeightInput.trim() === "" ? DEFAULT_GRID_CONFIG.row_height : Number(rowHeightInput);
+                                const clamped = clampRowHeight(v);
+                                setRowHeightInput(String(clamped));
+                                updateGridDraft({ row_height: clamped }, true);
                               }}
                             />
                           </div>
@@ -908,7 +1049,7 @@ export function SettingsModal({
             <button
               type="button"
               class="btn"
-              disabled=${saving}
+              disabled=${saving || backupBusy}
               onClick=${() => void requestClose()}
             >
               取消
@@ -916,7 +1057,7 @@ export function SettingsModal({
             <button
               type="button"
               class="btn btn-primary"
-              disabled=${loading || saving}
+              disabled=${loading || saving || backupBusy}
               onClick=${() => void handleSave()}
             >
               保存
@@ -928,19 +1069,12 @@ export function SettingsModal({
       ${confirmState &&
       html`
         <${ConfirmDialog}
+          key=${confirmState.id}
           title=${confirmState.title}
           message=${confirmState.message}
           actions=${confirmState.actions}
-          onAction=${(id) => {
-            const { resolve } = confirmState;
-            setConfirmState(null);
-            resolve(id);
-          }}
-          onCancel=${() => {
-            const { resolve } = confirmState;
-            setConfirmState(null);
-            resolve("cancel");
-          }}
+          onAction=${closeConfirm}
+          onCancel=${() => closeConfirm("cancel")}
         />
       `}
 
