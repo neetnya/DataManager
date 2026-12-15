@@ -1,0 +1,7 @@
+target/
+Data/
+Backup/
+config.json
+*.log
+.DS_Store
+Thumbs.db

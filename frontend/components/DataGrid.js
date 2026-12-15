@@ -1,0 +1,1443 @@
+import {
+  Fragment,
+  html,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from "../lib/html.js";
+import { readClipboardText, writeClipboardText } from "../lib/tauri.js";
+import { ChevronDown, ExternalLink, X } from "../lib/icons.js";
+import { columnDisplayName, splitGroupValues } from "../lib/api.js";
+
+const ROW_NUM_WIDTH = 48;
+const MIN_COL_WIDTH = 76;
+const HEADER_HEIGHT = 36;
+const OVERSCAN = 14;
+
+async function readClipboardSafe() {
+  try {
+    return (await readClipboardText()) ?? "";
+  } catch {
+    if (navigator.clipboard?.readText) {
+      return await navigator.clipboard.readText();
+    }
+    return "";
+  }
+}
+
+async function writeClipboardSafe(text) {
+  try {
+    await writeClipboardText(text);
+  } catch {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+    }
+  }
+}
+
+function parseClipboardMatrix(raw) {
+  if (raw.length === 0) {
+    return [[""]];
+  }
+  const lines = raw.split(/\r\n|\n|\r/);
+  if (lines.length > 1 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  return lines.map((line) => line.split("\t"));
+}
+
+function computePixelWidths(columns, availableWidth) {
+  const n = columns.length;
+  if (n === 0) return [];
+  const avail = Math.floor(Math.max(0, availableWidth));
+  const minTotal = n * MIN_COL_WIDTH;
+  if (avail <= minTotal) {
+    return Array(n).fill(MIN_COL_WIDTH);
+  }
+
+  const positives = columns
+    .map((c) => c.width_ratio)
+    .filter((r) => typeof r === "number" && Number.isFinite(r) && r > 0);
+  const fallbackWeight =
+    positives.length > 0 ? positives.reduce((a, b) => a + b, 0) / positives.length : 1;
+  const weights = columns.map((c) =>
+    typeof c.width_ratio === "number" && Number.isFinite(c.width_ratio) && c.width_ratio > 0
+      ? c.width_ratio
+      : fallbackWeight,
+  );
+
+  // 对齐 WPF DataGrid Star 列语义：在满足每列 >= MIN_COL_WIDTH 的前提下，
+  // 精确将可用宽度分配到整数像素，确保总宽严格等于视口宽度、不产生多余横向滚动条。
+  const widths = new Array(n).fill(0);
+  const frozen = new Array(n).fill(false);
+  let remaining = avail;
+
+  while (true) {
+    let freeWeightSum = 0;
+    let freeCount = 0;
+    for (let i = 0; i < n; i += 1) {
+      if (!frozen[i]) {
+        freeWeightSum += weights[i];
+        freeCount += 1;
+      }
+    }
+    if (freeCount === 0) break;
+    if (freeWeightSum <= 0) freeWeightSum = freeCount;
+
+    let clampedAny = false;
+    for (let i = 0; i < n; i += 1) {
+      if (frozen[i]) continue;
+      const share = (weights[i] / freeWeightSum) * remaining;
+      if (share < MIN_COL_WIDTH) {
+        widths[i] = MIN_COL_WIDTH;
+        frozen[i] = true;
+        remaining -= MIN_COL_WIDTH;
+        clampedAny = true;
+      }
+    }
+    if (!clampedAny) {
+      const fracs = [];
+      let used = 0;
+      for (let i = 0; i < n; i += 1) {
+        if (frozen[i]) continue;
+        const exact = (weights[i] / freeWeightSum) * remaining;
+        const floored = Math.max(MIN_COL_WIDTH, Math.floor(exact));
+        widths[i] = floored;
+        used += floored;
+        fracs.push({ idx: i, frac: exact - floored });
+      }
+      let leftover = remaining - used;
+      fracs.sort((a, b) => b.frac - a.frac);
+      for (let k = 0; k < leftover && k < fracs.length; k += 1) {
+        widths[fracs[k].idx] += 1;
+      }
+      break;
+    }
+  }
+  return widths;
+}
+
+function isImeComposing(e) {
+  return Boolean(e.isComposing || e.keyCode === 229);
+}
+
+export function DataGrid({
+  apiRef,
+  tableId,
+  columns,
+  rows,
+  rowHeight,
+  showLines,
+  groupSeparator,
+  columnFilters,
+  emptyColumns,
+  quickFilterColumnId,
+  quickFilterText,
+  groupCandidates,
+  tags,
+  rowTags,
+  groupTags,
+  focusedCell,
+  selectedRowIds,
+  onSelectionChange,
+  onColumnFilterChange,
+  onToggleEmptyColumn,
+  onCommitCellEdit,
+  onDeleteSelected,
+  onOpenUrl,
+  onSaveColumnWidths,
+  onCellContextMenu,
+  onEditRow,
+}) {
+  const scrollRef = useRef(null);
+  const editorRef = useRef(null);
+  const comboRef = useRef(null);
+  const filterInputRefs = useRef(new Map());
+  const anchorRowIdRef = useRef(null);
+  const anchorColRef = useRef(0);
+  const dragSelectRef = useRef(null);
+  const editComboRef = useRef(null);
+  const editCommittedRef = useRef(false);
+  const resizeCleanupRef = useRef(null);
+
+  const [containerWidth, setContainerWidth] = useState(960);
+  const [viewportHeight, setViewportHeight] = useState(600);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [dragWidths, setDragWidths] = useState(null);
+  const [draggingCol, setDraggingCol] = useState(null);
+  const [editing, setEditing] = useState(null);
+  const [editComboRect, setEditComboRect] = useState(null);
+  const [editComboActiveIdx, setEditComboActiveIdx] = useState(-1);
+  const [editComboShowAll, setEditComboShowAll] = useState(true);
+  const [cellRange, setCellRange] = useState(null);
+  const [openCombo, setOpenCombo] = useState(null);
+  const [comboActiveIdx, setComboActiveIdx] = useState(0);
+
+  const safeRowHeight = Math.min(96, Math.max(20, rowHeight || 30));
+
+  useEffect(() => {
+    setEditing(null);
+    setEditComboRect(null);
+    setEditComboActiveIdx(-1);
+    setCellRange(null);
+    dragSelectRef.current = null;
+    setOpenCombo(null);
+    setDragWidths(null);
+    setDraggingCol(null);
+    anchorRowIdRef.current = null;
+    anchorColRef.current = 0;
+    if (resizeCleanupRef.current) {
+      resizeCleanupRef.current();
+      resizeCleanupRef.current = null;
+    }
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
+    setScrollTop(0);
+  }, [tableId]);
+
+  useEffect(() => {
+    const onMouseUp = () => {
+      dragSelectRef.current = null;
+    };
+    window.addEventListener("mouseup", onMouseUp);
+    return () => {
+      window.removeEventListener("mouseup", onMouseUp);
+      if (resizeCleanupRef.current) {
+        resizeCleanupRef.current();
+        resizeCleanupRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const update = () => {
+      setContainerWidth(el.clientWidth);
+      setViewportHeight(el.clientHeight);
+    };
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!openCombo) return;
+    const onDown = (e) => {
+      const target = e.target;
+      if (comboRef.current?.contains(target)) return;
+      if (target?.closest?.(`[data-combo-col="${openCombo.columnId}"]`)) return;
+      setOpenCombo(null);
+    };
+    const onResize = () => setOpenCombo(null);
+    window.addEventListener("mousedown", onDown, true);
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("mousedown", onDown, true);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [openCombo]);
+
+  const baseWidths = useMemo(
+    () => computePixelWidths(columns, Math.max(0, containerWidth - ROW_NUM_WIDTH)),
+    [columns, containerWidth],
+  );
+  const colWidths = dragWidths && dragWidths.length === columns.length ? dragWidths : baseWidths;
+  const totalWidth = useMemo(
+    () => ROW_NUM_WIDTH + colWidths.reduce((a, b) => a + b, 0),
+    [colWidths],
+  );
+
+  const emptySet = useMemo(() => new Set(emptyColumns), [emptyColumns]);
+  const tagNameMap = useMemo(() => {
+    const m = new Map();
+    for (const t of tags) m.set(t.id, t.name);
+    return m;
+  }, [tags]);
+
+  const rowTagNamesMap = useMemo(() => {
+    const m = new Map();
+    for (const link of rowTags) {
+      const name = tagNameMap.get(link.tag_id);
+      if (!name) continue;
+      const list = m.get(link.row_id);
+      if (list) list.push(name);
+      else m.set(link.row_id, [name]);
+    }
+    return m;
+  }, [rowTags, tagNameMap]);
+
+  const groupTagNamesMap = useMemo(() => {
+    const m = new Map();
+    for (const link of groupTags) {
+      const name = tagNameMap.get(link.tag_id);
+      if (!name) continue;
+      const key = `${link.column_id}\u0000${link.group_value}`;
+      const list = m.get(key);
+      if (list) list.push(name);
+      else m.set(key, [name]);
+    }
+    return m;
+  }, [groupTags, tagNameMap]);
+
+  const rowIndexMap = useMemo(() => {
+    const m = new Map();
+    rows.forEach((r, idx) => m.set(r.rid, idx));
+    return m;
+  }, [rows]);
+
+  // 固定行高轻量虚拟滚动（考虑 36px sticky 表头高度）
+  const totalHeight = rows.length * safeRowHeight;
+  const visibleBodyHeight = Math.max(safeRowHeight, viewportHeight - HEADER_HEIGHT);
+  const clampedScrollTop = Math.max(0, Math.min(scrollTop, Math.max(0, totalHeight - visibleBodyHeight)));
+  const startIndex = Math.max(0, Math.floor(clampedScrollTop / safeRowHeight) - OVERSCAN);
+  const endIndex = Math.min(
+    rows.length - 1,
+    Math.ceil((clampedScrollTop + visibleBodyHeight) / safeRowHeight) + OVERSCAN,
+  );
+
+  const scrollToIndex = useCallback(
+    (idx, { align = "auto" } = {}) => {
+      const el = scrollRef.current;
+      if (!el || idx < 0 || idx >= rows.length) return;
+      const bodyHeight = Math.max(safeRowHeight, el.clientHeight - HEADER_HEIGHT);
+      const maxScroll = Math.max(0, rows.length * safeRowHeight - bodyHeight);
+      const rowTop = idx * safeRowHeight;
+      const rowBottom = rowTop + safeRowHeight;
+      let nextTop = el.scrollTop;
+      if (align === "center") {
+        nextTop = Math.round(rowTop - (bodyHeight - safeRowHeight) / 2);
+      } else if (rowTop < el.scrollTop) {
+        nextTop = rowTop;
+      } else if (rowBottom > el.scrollTop + bodyHeight) {
+        nextTop = rowBottom - bodyHeight;
+      }
+      nextTop = Math.max(0, Math.min(maxScroll, nextTop));
+      if (nextTop !== el.scrollTop) {
+        el.scrollTop = nextTop;
+        setScrollTop(nextTop);
+      }
+    },
+    [rows.length, safeRowHeight],
+  );
+
+  // 规范化局部单元格矩形选区：{ r1, r2, c1, c2, mode }
+  const normalizedRange = useMemo(() => {
+    if (!cellRange || rows.length === 0 || columns.length === 0) return null;
+    const rA = rowIndexMap.get(cellRange.anchorRowId);
+    const rB = rowIndexMap.get(cellRange.focusRowId);
+    if (rA === undefined || rB === undefined) return null;
+    const c1 = Math.max(0, Math.min(columns.length - 1, Math.min(cellRange.anchorCol, cellRange.focusCol)));
+    const c2 = Math.max(0, Math.min(columns.length - 1, Math.max(cellRange.anchorCol, cellRange.focusCol)));
+    return {
+      r1: Math.min(rA, rB),
+      r2: Math.max(rA, rB),
+      c1,
+      c2,
+      mode: cellRange.mode,
+    };
+  }, [cellRange, columns.length, rowIndexMap, rows.length]);
+
+  const startEdit = useCallback(
+    (row, colIndex) => {
+      const col = columns[colIndex];
+      if (!col) return;
+      editCommittedRef.current = false;
+      setOpenCombo(null);
+      setEditComboActiveIdx(-1);
+      setEditComboShowAll(true);
+      const val = row.values[colIndex] ?? "";
+      setEditing({
+        rowId: row.rid,
+        colIndex,
+        columnId: col.id,
+        isGroup: Boolean(col.is_group),
+        initialValue: val,
+        draft: val,
+      });
+    },
+    [columns],
+  );
+
+  useEffect(() => {
+    if (editing && editorRef.current) {
+      editorRef.current.focus();
+      editorRef.current.select();
+      if (editing.isGroup) {
+        const rect = editorRef.current.getBoundingClientRect();
+        const width = Math.min(Math.max(rect.width, 160), Math.max(160, window.innerWidth - 12));
+        const spaceBelow = window.innerHeight - rect.bottom - 12;
+        const maxHeight = Math.max(100, Math.min(240, spaceBelow));
+        setEditComboRect({
+          left: Math.max(6, Math.min(rect.left, window.innerWidth - width - 6)),
+          top: rect.bottom + 2,
+          width,
+          maxHeight,
+        });
+      } else {
+        setEditComboRect(null);
+      }
+    } else {
+      setEditComboRect(null);
+    }
+  }, [editing?.rowId, editing?.colIndex, editing?.isGroup]);
+
+  const editComboOptions = useMemo(() => {
+    if (!editing?.isGroup) return [];
+    const all = groupCandidates[String(editing.columnId)] ?? [];
+    if (editComboShowAll) return all;
+    const q = (editing.draft ?? "").trim().toLowerCase();
+    if (!q) return all;
+    return all.filter((item) => item.toLowerCase().includes(q));
+  }, [editComboShowAll, editing?.columnId, editing?.draft, editing?.isGroup, groupCandidates]);
+
+  useEffect(() => {
+    if (!editing?.isGroup || !editComboRef.current || editComboActiveIdx < 0) return;
+    const activeEl = editComboRef.current.querySelector?.(`[data-edit-combo-idx="${editComboActiveIdx}"]`);
+    activeEl?.scrollIntoView?.({ block: "nearest" });
+  }, [editComboActiveIdx, editing?.isGroup]);
+
+  const commitEdit = useCallback(
+    async (overrideValue) => {
+      if (!editing || editCommittedRef.current) return;
+      editCommittedRef.current = true;
+      const current = editing;
+      const finalValue = overrideValue !== undefined ? overrideValue : current.draft;
+      setEditing(null);
+      setEditComboRect(null);
+      setEditComboActiveIdx(-1);
+      if (finalValue !== current.initialValue) {
+        await onCommitCellEdit([
+          {
+            row_id: current.rowId,
+            column_id: current.columnId,
+            value: finalValue,
+          },
+        ]);
+      }
+      scrollRef.current?.focus({ preventScroll: true });
+    },
+    [editing, onCommitCellEdit],
+  );
+
+  const cancelEdit = useCallback(() => {
+    editCommittedRef.current = true;
+    setEditing(null);
+    setEditComboRect(null);
+    setEditComboActiveIdx(-1);
+    scrollRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  const copySelection = useCallback(async () => {
+    if (selectedRowIds.size === 0 && !focusedCell) return;
+    if (normalizedRange && normalizedRange.mode === "cells") {
+      const lines = [];
+      for (let r = normalizedRange.r1; r <= normalizedRange.r2; r += 1) {
+        const row = rows[r];
+        if (!row) continue;
+        const slice = [];
+        for (let c = normalizedRange.c1; c <= normalizedRange.c2; c += 1) {
+          slice.push(row.values[c] ?? "");
+        }
+        lines.push(slice.join("\t"));
+      }
+      await writeClipboardSafe(lines.join("\r\n"));
+      return;
+    }
+    if (selectedRowIds.size <= 1 && focusedCell) {
+      const idx = rowIndexMap.get(focusedCell.rowId);
+      if (idx !== undefined) {
+        await writeClipboardSafe(rows[idx].values[focusedCell.colIndex] ?? "");
+      }
+    } else {
+      const ordered = rows.filter((r) => selectedRowIds.has(r.rid));
+      const text = ordered.map((r) => r.values.join("\t")).join("\r\n");
+      await writeClipboardSafe(text);
+    }
+  }, [focusedCell, normalizedRange, rowIndexMap, rows, selectedRowIds]);
+
+  useImperativeHandle(
+    apiRef,
+    () => ({
+      scrollToRowId: (rid) => {
+        const idx = rowIndexMap.get(rid);
+        if (idx !== undefined) {
+          scrollToIndex(idx, { align: "center" });
+        }
+      },
+      focus: () => {
+        scrollRef.current?.focus({ preventScroll: true });
+      },
+      startEditingFocused: () => {
+        if (!focusedCell) return;
+        const idx = rowIndexMap.get(focusedCell.rowId);
+        if (idx === undefined) return;
+        const row = rows[idx];
+        if (row) startEdit(row, focusedCell.colIndex);
+      },
+      copySelection: () => {
+        void copySelection();
+      },
+      getSelectedUrls: (fallbackRowId, fallbackColIndex) => {
+        const urls = [];
+        const seen = new Set();
+        const pushUrl = (raw) => {
+          const trimmed = (raw ?? "").trim();
+          if (trimmed.length > 0 && !seen.has(trimmed)) {
+            seen.add(trimmed);
+            urls.push(trimmed);
+          }
+        };
+        if (normalizedRange && normalizedRange.mode === "cells") {
+          for (let r = normalizedRange.r1; r <= normalizedRange.r2; r += 1) {
+            const row = rows[r];
+            if (!row) continue;
+            for (let c = normalizedRange.c1; c <= normalizedRange.c2; c += 1) {
+              if (columns[c]?.is_url) {
+                pushUrl(row.values[c]);
+              }
+            }
+          }
+          return urls;
+        }
+        if (selectedRowIds.size > 1 || normalizedRange?.mode === "rows") {
+          const urlCols =
+            typeof fallbackColIndex === "number" && columns[fallbackColIndex]?.is_url
+              ? [fallbackColIndex]
+              : columns.map((c, idx) => (c.is_url ? idx : -1)).filter((idx) => idx >= 0);
+          for (const row of rows) {
+            if (!selectedRowIds.has(row.rid)) continue;
+            for (const c of urlCols) {
+              pushUrl(row.values[c]);
+            }
+          }
+          return urls;
+        }
+        if (typeof fallbackColIndex === "number" && columns[fallbackColIndex]?.is_url) {
+          const idx = rowIndexMap.get(fallbackRowId);
+          if (idx !== undefined) {
+            pushUrl(rows[idx].values[fallbackColIndex]);
+          }
+        }
+        return urls;
+      },
+      focusFilter: (colIndex) => {
+        if (columns.length === 0) return;
+        let targetCol = null;
+        if (typeof colIndex === "number" && columns[colIndex]) {
+          targetCol = columns[colIndex];
+        } else if (focusedCell && columns[focusedCell.colIndex]) {
+          targetCol = columns[focusedCell.colIndex];
+        } else {
+          targetCol = columns.find((c) => c.is_quick) ?? columns[0];
+        }
+        if (!targetCol) return;
+        const input = filterInputRefs.current.get(targetCol.id);
+        if (input && !input.disabled) {
+          input.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+          input.focus();
+          input.select();
+        }
+      },
+    }),
+    [columns, copySelection, focusedCell, normalizedRange, rowIndexMap, rows, scrollToIndex, selectedRowIds, startEdit],
+  );
+
+  // 点击行号列：整行选择模式
+  const selectRowHeaderWithModifiers = useCallback(
+    (rowId, colIndex, e) => {
+      const nextFocused = { rowId, colIndex };
+      if (e.shiftKey && anchorRowIdRef.current !== null) {
+        const aIdx = rowIndexMap.get(anchorRowIdRef.current);
+        const bIdx = rowIndexMap.get(rowId);
+        if (aIdx !== undefined && bIdx !== undefined) {
+          const start = Math.min(aIdx, bIdx);
+          const end = Math.max(aIdx, bIdx);
+          const next = new Set(e.ctrlKey || e.metaKey ? selectedRowIds : []);
+          for (let i = start; i <= end; i += 1) {
+            next.add(rows[i].rid);
+          }
+          setCellRange({
+            anchorRowId: anchorRowIdRef.current,
+            anchorCol: 0,
+            focusRowId: rowId,
+            focusCol: Math.max(0, columns.length - 1),
+            mode: "rows",
+          });
+          onSelectionChange(nextFocused, next);
+          return;
+        }
+      }
+      if (e.ctrlKey || e.metaKey) {
+        const next = new Set(selectedRowIds);
+        if (next.has(rowId)) {
+          next.delete(rowId);
+        } else {
+          next.add(rowId);
+        }
+        anchorRowIdRef.current = rowId;
+        anchorColRef.current = 0;
+        setCellRange(null);
+        onSelectionChange(nextFocused, next);
+        return;
+      }
+      anchorRowIdRef.current = rowId;
+      anchorColRef.current = 0;
+      setCellRange({
+        anchorRowId: rowId,
+        anchorCol: 0,
+        focusRowId: rowId,
+        focusCol: Math.max(0, columns.length - 1),
+        mode: "rows",
+      });
+      onSelectionChange(nextFocused, new Set([rowId]));
+    },
+    [columns.length, onSelectionChange, rowIndexMap, rows, selectedRowIds],
+  );
+
+  // 点击单元格：单元格级矩形选区模式（支持 Shift 扩选与拖拽框选）
+  const selectCellWithModifiers = useCallback(
+    (rowId, colIndex, e) => {
+      const nextFocused = { rowId, colIndex };
+      if (e.shiftKey && anchorRowIdRef.current !== null) {
+        const aIdx = rowIndexMap.get(anchorRowIdRef.current);
+        const bIdx = rowIndexMap.get(rowId);
+        if (aIdx !== undefined && bIdx !== undefined) {
+          const start = Math.min(aIdx, bIdx);
+          const end = Math.max(aIdx, bIdx);
+          const next = new Set();
+          for (let i = start; i <= end; i += 1) {
+            next.add(rows[i].rid);
+          }
+          setCellRange({
+            anchorRowId: anchorRowIdRef.current,
+            anchorCol: anchorColRef.current,
+            focusRowId: rowId,
+            focusCol: colIndex,
+            mode: "cells",
+          });
+          onSelectionChange(nextFocused, next);
+          return;
+        }
+      }
+      if (e.ctrlKey || e.metaKey) {
+        const next = new Set(selectedRowIds);
+        if (next.has(rowId)) {
+          next.delete(rowId);
+        } else {
+          next.add(rowId);
+        }
+        anchorRowIdRef.current = rowId;
+        anchorColRef.current = colIndex;
+        setCellRange(null);
+        onSelectionChange(nextFocused, next);
+        return;
+      }
+      anchorRowIdRef.current = rowId;
+      anchorColRef.current = colIndex;
+      dragSelectRef.current = { anchorRowId: rowId, anchorCol: colIndex };
+      setCellRange({
+        anchorRowId: rowId,
+        anchorCol: colIndex,
+        focusRowId: rowId,
+        focusCol: colIndex,
+        mode: "cells",
+      });
+      onSelectionChange(nextFocused, new Set([rowId]));
+    },
+    [onSelectionChange, rowIndexMap, rows, selectedRowIds],
+  );
+
+  const handleResizePointerDown = useCallback(
+    (colIndex, e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (resizeCleanupRef.current) {
+        resizeCleanupRef.current();
+        resizeCleanupRef.current = null;
+      }
+      const startX = e.clientX;
+      const startWidths = [...colWidths];
+      let latestWidths = startWidths;
+      setDraggingCol(colIndex);
+      setDragWidths(startWidths);
+
+      const onMove = (ev) => {
+        if (colIndex >= startWidths.length - 1) return;
+        const delta = Math.round(ev.clientX - startX);
+        const next = [...startWidths];
+        if (delta > 0) {
+          // 向右拉宽：依次从右侧各列借用宽度，保持总宽度恒定（不撑出横向滚动条）
+          let maxGrow = 0;
+          for (let j = colIndex + 1; j < startWidths.length; j += 1) {
+            maxGrow += Math.max(0, startWidths[j] - MIN_COL_WIDTH);
+          }
+          const grow = Math.min(delta, maxGrow);
+          next[colIndex] = startWidths[colIndex] + grow;
+          let rem = grow;
+          for (let j = colIndex + 1; j < startWidths.length && rem > 0; j += 1) {
+            const take = Math.min(rem, Math.max(0, startWidths[j] - MIN_COL_WIDTH));
+            next[j] = startWidths[j] - take;
+            rem -= take;
+          }
+        } else if (delta < 0) {
+          // 向左缩窄：将释放的宽度还给紧邻右侧列
+          const shrink = Math.min(-delta, Math.max(0, startWidths[colIndex] - MIN_COL_WIDTH));
+          next[colIndex] = startWidths[colIndex] - shrink;
+          next[colIndex + 1] = startWidths[colIndex + 1] + shrink;
+        }
+        latestWidths = next;
+        setDragWidths(next);
+      };
+
+      const cleanup = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onCancel);
+      };
+
+      const onUp = () => {
+        cleanup();
+        resizeCleanupRef.current = null;
+        setDraggingCol(null);
+        setDragWidths(null);
+        const sum = latestWidths.reduce((a, b) => a + b, 0);
+        if (sum > 0) {
+          const payload = columns.map((c, idx) => ({
+            column_id: c.id,
+            width_ratio: Number((latestWidths[idx] / sum).toFixed(6)),
+          }));
+          onSaveColumnWidths(payload);
+        }
+      };
+
+      const onCancel = () => {
+        cleanup();
+        resizeCleanupRef.current = null;
+        setDraggingCol(null);
+        setDragWidths(null);
+      };
+
+      resizeCleanupRef.current = cleanup;
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onCancel);
+    },
+    [colWidths, columns, onSaveColumnWidths],
+  );
+
+  const handleGridKeyDown = useCallback(
+    async (e) => {
+      if (editing) return;
+      const target = e.target;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      const mod = e.ctrlKey || e.metaKey;
+      const lower = e.key.toLowerCase();
+
+      if (mod && !e.shiftKey && lower === "c") {
+        if (selectedRowIds.size === 0 && !focusedCell) return;
+        e.preventDefault();
+        await copySelection();
+        return;
+      }
+
+      if (mod && !e.shiftKey && lower === "v") {
+        if (!focusedCell && !normalizedRange) return;
+        const startRow = normalizedRange
+          ? normalizedRange.r1
+          : rowIndexMap.get(focusedCell.rowId);
+        const startCol = normalizedRange
+          ? normalizedRange.c1
+          : focusedCell.colIndex;
+        if (startRow === undefined) return;
+        e.preventDefault();
+        const raw = await readClipboardSafe();
+        const matrix = parseClipboardMatrix(raw);
+        const patches = [];
+        for (let rOff = 0; rOff < matrix.length; rOff += 1) {
+          const row = rows[startRow + rOff];
+          if (!row) break;
+          const cells = matrix[rOff];
+          for (let cOff = 0; cOff < cells.length; cOff += 1) {
+            const colIdx = startCol + cOff;
+            const col = columns[colIdx];
+            if (!col) break;
+            const nextVal = cells[cOff];
+            if ((row.values[colIdx] ?? "") !== nextVal) {
+              patches.push({ row_id: row.rid, column_id: col.id, value: nextVal });
+            }
+          }
+        }
+        if (patches.length > 0) {
+          await onCommitCellEdit(patches);
+        }
+        return;
+      }
+
+      if (mod && lower === "a") {
+        if (rows.length === 0) return;
+        e.preventDefault();
+        const all = new Set(rows.map((r) => r.rid));
+        setCellRange({
+          anchorRowId: rows[0].rid,
+          anchorCol: 0,
+          focusRowId: rows[rows.length - 1].rid,
+          focusCol: Math.max(0, columns.length - 1),
+          mode: "rows",
+        });
+        onSelectionChange(focusedCell ?? { rowId: rows[0].rid, colIndex: 0 }, all);
+        return;
+      }
+
+      if (e.key === "Delete") {
+        if (selectedRowIds.size > 0 || focusedCell) {
+          e.preventDefault();
+          onDeleteSelected();
+        }
+        return;
+      }
+
+      if (e.key === "F2" && !mod && !e.shiftKey && !e.altKey) {
+        if (onEditRow && (selectedRowIds.size > 0 || focusedCell)) {
+          e.preventDefault();
+          onEditRow();
+        }
+        return;
+      }
+
+      if (e.key === "Enter") {
+        if (!focusedCell) return;
+        const idx = rowIndexMap.get(focusedCell.rowId);
+        if (idx !== undefined) {
+          e.preventDefault();
+          startEdit(rows[idx], focusedCell.colIndex);
+        }
+        return;
+      }
+
+      if (
+        e.key === "ArrowUp" ||
+        e.key === "ArrowDown" ||
+        e.key === "ArrowLeft" ||
+        e.key === "ArrowRight"
+      ) {
+        if (rows.length === 0 || columns.length === 0) return;
+        e.preventDefault();
+        const curRow = focusedCell ? (rowIndexMap.get(focusedCell.rowId) ?? 0) : 0;
+        const curCol = focusedCell ? focusedCell.colIndex : 0;
+        const nextRow =
+          e.key === "ArrowUp"
+            ? Math.max(0, curRow - 1)
+            : e.key === "ArrowDown"
+              ? Math.min(rows.length - 1, curRow + 1)
+              : curRow;
+        const nextCol =
+          e.key === "ArrowLeft"
+            ? Math.max(0, curCol - 1)
+            : e.key === "ArrowRight"
+              ? Math.min(columns.length - 1, curCol + 1)
+              : curCol;
+        const targetRid = rows[nextRow].rid;
+        if (e.shiftKey && anchorRowIdRef.current !== null) {
+          const aIdx = rowIndexMap.get(anchorRowIdRef.current) ?? curRow;
+          const start = Math.min(aIdx, nextRow);
+          const end = Math.max(aIdx, nextRow);
+          const nextSel = new Set();
+          for (let i = start; i <= end; i += 1) nextSel.add(rows[i].rid);
+          setCellRange({
+            anchorRowId: anchorRowIdRef.current,
+            anchorCol: anchorColRef.current,
+            focusRowId: targetRid,
+            focusCol: nextCol,
+            mode: "cells",
+          });
+          onSelectionChange({ rowId: targetRid, colIndex: nextCol }, nextSel);
+        } else {
+          anchorRowIdRef.current = targetRid;
+          anchorColRef.current = nextCol;
+          setCellRange({
+            anchorRowId: targetRid,
+            anchorCol: nextCol,
+            focusRowId: targetRid,
+            focusCol: nextCol,
+            mode: "cells",
+          });
+          onSelectionChange({ rowId: targetRid, colIndex: nextCol }, new Set([targetRid]));
+        }
+        scrollToIndex(nextRow, { align: "auto" });
+      }
+    },
+    [
+      columns,
+      copySelection,
+      editing,
+      focusedCell,
+      normalizedRange,
+      onCommitCellEdit,
+      onDeleteSelected,
+      onEditRow,
+      onSelectionChange,
+      rowIndexMap,
+      rows,
+      scrollToIndex,
+      selectedRowIds,
+      startEdit,
+    ],
+  );
+
+  const handleScroll = useCallback((e) => {
+    setScrollTop(e.currentTarget.scrollTop);
+    setOpenCombo((prev) => (prev ? null : prev));
+  }, []);
+
+  const openComboFor = (colId, anchorEl, showAll) => {
+    const rect = anchorEl.getBoundingClientRect();
+    const width = Math.min(Math.max(rect.width, 160), Math.max(160, window.innerWidth - 12));
+    const maxHeight = Math.max(120, Math.min(260, window.innerHeight - rect.bottom - 12));
+    setOpenCombo({
+      columnId: colId,
+      left: Math.max(6, Math.min(rect.left, window.innerWidth - width - 6)),
+      top: rect.bottom + 4,
+      width,
+      maxHeight,
+      showAll,
+    });
+  };
+
+  const comboOptions = useMemo(() => {
+    if (!openCombo) return [];
+    const all = groupCandidates[String(openCombo.columnId)] ?? [];
+    if (openCombo.showAll) return all;
+    const q = (columnFilters[String(openCombo.columnId)] ?? "").trim().toLowerCase();
+    if (!q) return all;
+    return all.filter((item) => item.toLowerCase().includes(q));
+  }, [columnFilters, groupCandidates, openCombo]);
+
+  useEffect(() => {
+    if (!openCombo) return;
+    const currentVal = columnFilters[String(openCombo.columnId)] ?? "";
+    const curIdx = comboOptions.indexOf(currentVal);
+    setComboActiveIdx(curIdx >= 0 ? curIdx : 0);
+  }, [openCombo?.columnId, openCombo?.showAll, comboOptions]);
+
+  useEffect(() => {
+    if (!openCombo || !comboRef.current) return;
+    const activeEl = comboRef.current.querySelector?.(`[data-combo-idx="${comboActiveIdx}"]`);
+    activeEl?.scrollIntoView?.({ block: "nearest" });
+  }, [comboActiveIdx, openCombo]);
+
+  const renderedRows = [];
+  for (let rowIdx = startIndex; rowIdx <= endIndex; rowIdx += 1) {
+    const row = rows[rowIdx];
+    const isFullRowSelected =
+      selectedRowIds.has(row.rid) && (!normalizedRange || normalizedRange.mode === "rows");
+    const rowTagNames = rowTagNamesMap.get(row.rid);
+
+    renderedRows.push(html`
+      <div
+        key=${row.rid}
+        class=${`grid-row ${isFullRowSelected ? "selected" : ""}`}
+        style=${{
+          transform: `translateY(${rowIdx * safeRowHeight}px)`,
+          height: safeRowHeight,
+          width: totalWidth,
+        }}
+      >
+        <div
+          class="grid-row-num"
+          title=${rowTagNames && rowTagNames.length > 0
+            ? `行标签：${rowTagNames.join(" · ")}`
+            : undefined}
+          onMouseDown=${(e) => {
+            if (e.button !== 0) return;
+            scrollRef.current?.focus({ preventScroll: true });
+            selectRowHeaderWithModifiers(row.rid, focusedCell?.colIndex ?? 0, e);
+          }}
+        >
+          ${rowIdx + 1}
+        </div>
+
+        ${columns.map((col, colIndex) => {
+          const val = row.values[colIndex] ?? "";
+          const isFocused = focusedCell?.rowId === row.rid && focusedCell?.colIndex === colIndex;
+          const isEditing = editing?.rowId === row.rid && editing?.colIndex === colIndex;
+
+          const cellGroupTags = [];
+          if (col.is_group && val) {
+            const seen = new Set();
+            for (const part of splitGroupValues(val, groupSeparator)) {
+              const names = groupTagNamesMap.get(`${col.id}\u0000${part}`);
+              if (!names) continue;
+              for (const name of names) {
+                if (!seen.has(name)) {
+                  seen.add(name);
+                  cellGroupTags.push(name);
+                }
+              }
+            }
+          }
+
+          // 对齐 WPF：分组列右侧展示分组标签文本，其余列右侧展示整行标签文本
+          const cellTagText = col.is_group
+            ? cellGroupTags.join(" · ")
+            : rowTagNames && rowTagNames.length > 0
+              ? rowTagNames.join(" · ")
+              : "";
+
+          const tooltipParts = [];
+          if (val) tooltipParts.push(val);
+          if (col.is_group && cellGroupTags.length > 0) {
+            tooltipParts.push(`分组标签：${cellGroupTags.join(" · ")}`);
+          } else if (!col.is_group && rowTagNames && rowTagNames.length > 0) {
+            tooltipParts.push(`行标签：${rowTagNames.join(" · ")}`);
+          }
+
+          const isInCellRange = Boolean(
+            normalizedRange &&
+              normalizedRange.mode === "cells" &&
+              (normalizedRange.r1 !== normalizedRange.r2 || normalizedRange.c1 !== normalizedRange.c2) &&
+              rowIdx >= normalizedRange.r1 &&
+              rowIdx <= normalizedRange.r2 &&
+              colIndex >= normalizedRange.c1 &&
+              colIndex <= normalizedRange.c2,
+          );
+
+          return html`
+            <div
+              key=${col.id}
+              class=${`grid-cell ${isInCellRange ? "in-range" : ""} ${isFocused ? "focused" : ""} ${
+                isEditing ? "editing" : ""
+              } ${col.is_url ? "is-url" : ""}`}
+              style=${{ width: colWidths[colIndex] }}
+              title=${!isEditing && tooltipParts.length > 0 ? tooltipParts.join("\n") : undefined}
+              onMouseDown=${(e) => {
+                if (isEditing) return;
+                if (e.button === 0) {
+                  scrollRef.current?.focus({ preventScroll: true });
+                  selectCellWithModifiers(row.rid, colIndex, e);
+                } else if (e.button === 2) {
+                  scrollRef.current?.focus({ preventScroll: true });
+                  const inCurrentRange = normalizedRange
+                    ? rowIdx >= normalizedRange.r1 &&
+                      rowIdx <= normalizedRange.r2 &&
+                      colIndex >= normalizedRange.c1 &&
+                      colIndex <= normalizedRange.c2
+                    : selectedRowIds.has(row.rid);
+                  if (!inCurrentRange) {
+                    anchorRowIdRef.current = row.rid;
+                    anchorColRef.current = colIndex;
+                    setCellRange({
+                      anchorRowId: row.rid,
+                      anchorCol: colIndex,
+                      focusRowId: row.rid,
+                      focusCol: colIndex,
+                      mode: "cells",
+                    });
+                    onSelectionChange({ rowId: row.rid, colIndex }, new Set([row.rid]));
+                  } else {
+                    onSelectionChange({ rowId: row.rid, colIndex }, selectedRowIds);
+                  }
+                }
+              }}
+              onMouseEnter=${(e) => {
+                if (!dragSelectRef.current || !(e.buttons & 1)) return;
+                const { anchorRowId, anchorCol } = dragSelectRef.current;
+                const aIdx = rowIndexMap.get(anchorRowId);
+                if (aIdx === undefined) return;
+                const start = Math.min(aIdx, rowIdx);
+                const end = Math.max(aIdx, rowIdx);
+                const nextSel = new Set();
+                for (let i = start; i <= end; i += 1) {
+                  nextSel.add(rows[i].rid);
+                }
+                setCellRange({
+                  anchorRowId,
+                  anchorCol,
+                  focusRowId: row.rid,
+                  focusCol: colIndex,
+                  mode: "cells",
+                });
+                onSelectionChange({ rowId: row.rid, colIndex }, nextSel);
+              }}
+              onDblClick=${(e) => {
+                if (isEditing) return;
+                e.preventDefault();
+                if (col.is_url && val.trim().length > 0) {
+                  onOpenUrl(val.trim());
+                } else {
+                  startEdit(row, colIndex);
+                }
+              }}
+              onContextMenu=${(e) => {
+                if (isEditing) return;
+                e.preventDefault();
+                onCellContextMenu(e, row, colIndex, col);
+              }}
+            >
+              ${isEditing
+                ? html`
+                    <input
+                      ref=${editorRef}
+                      class="cell-editor"
+                      value=${editing.draft}
+                      onInput=${(e) => {
+                        const draft = e.currentTarget.value;
+                        setEditing((prev) => (prev ? { ...prev, draft } : null));
+                        if (editing.isGroup) {
+                          setEditComboShowAll(false);
+                          setEditComboActiveIdx(-1);
+                        }
+                      }}
+                      onBlur=${() => {
+                        void commitEdit();
+                      }}
+                      onKeyDown=${(e) => {
+                        if (isImeComposing(e)) return;
+                        if (editing.isGroup && editComboOptions.length > 0 && e.key === "ArrowDown") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setEditComboActiveIdx((prev) => (prev + 1) % editComboOptions.length);
+                          return;
+                        }
+                        if (editing.isGroup && editComboOptions.length > 0 && e.key === "ArrowUp") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setEditComboActiveIdx((prev) =>
+                            prev <= 0 ? editComboOptions.length - 1 : prev - 1,
+                          );
+                          return;
+                        }
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (
+                            editing.isGroup &&
+                            editComboActiveIdx >= 0 &&
+                            editComboOptions[editComboActiveIdx] !== undefined
+                          ) {
+                            void commitEdit(editComboOptions[editComboActiveIdx]);
+                          } else {
+                            void commitEdit();
+                          }
+                        } else if (e.key === "Escape") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          cancelEdit();
+                        }
+                      }}
+                    />
+                  `
+                : html`
+                    <${Fragment}>
+                      <span class=${`grid-cell-text ${val.trim() ? "has-value" : ""}`}>
+                        ${val}
+                      </span>
+                      ${cellTagText && html`<span class="cell-tag-text">${cellTagText}</span>`}
+                      ${col.is_url &&
+                      val.trim().length > 0 &&
+                      html`
+                        <button
+                          type="button"
+                          class="cell-url-btn"
+                          tabIndex=${-1}
+                          title="打开链接"
+                          onMouseDown=${(e) => e.stopPropagation()}
+                          onClick=${(e) => {
+                            e.stopPropagation();
+                            onOpenUrl(val.trim());
+                          }}
+                        >
+                          <${ExternalLink} size=${12} />
+                        </button>
+                      `}
+                    <//>
+                  `}
+            </div>
+          `;
+        })}
+      </div>
+    `);
+  }
+
+  return html`
+    <div
+      ref=${scrollRef}
+      class=${`grid-container ${showLines ? "show-lines" : ""} ${
+        totalWidth <= containerWidth ? "no-hscroll" : ""
+      }`}
+      tabIndex=${0}
+      onScroll=${handleScroll}
+      onKeyDown=${handleGridKeyDown}
+    >
+      <div class="grid-canvas" style=${{ width: totalWidth }}>
+        <div class="grid-header" style=${{ width: totalWidth }}>
+          <div class="grid-header-corner" />
+          ${columns.map((col, idx) => {
+            const key = String(col.id);
+            const rawFilter = columnFilters[key] ?? "";
+            const isQuickCol =
+              quickFilterColumnId === col.id &&
+              Boolean(quickFilterText && quickFilterText.length > 0);
+            const displayFilter = rawFilter || (isQuickCol ? (quickFilterText ?? "") : "");
+            const isEmptyActive = emptySet.has(col.id);
+            const hasValue = displayFilter.length > 0;
+
+            return html`
+              <div
+                key=${col.id}
+                class="grid-header-cell"
+                style=${{ width: colWidths[idx] }}
+                data-combo-col=${col.is_group ? col.id : undefined}
+              >
+                <div class="header-filter-wrap">
+                  <input
+                    ref=${(el) => {
+                      if (el) filterInputRefs.current.set(col.id, el);
+                      else filterInputRefs.current.delete(col.id);
+                    }}
+                    class=${`header-filter-input ${hasValue && !isEmptyActive ? "active" : ""} ${
+                      col.is_group && !isEmptyActive ? "has-dropdown" : ""
+                    }`}
+                    disabled=${isEmptyActive}
+                    value=${isEmptyActive ? "" : displayFilter}
+                    placeholder=${columnDisplayName(col)}
+                    onFocus=${(e) => {
+                      if (col.is_group && !isEmptyActive) {
+                        const wrap = e.currentTarget.parentElement;
+                        if (wrap) openComboFor(col.id, wrap, !hasValue);
+                      }
+                    }}
+                    onClick=${(e) => {
+                      if (col.is_group && !isEmptyActive && openCombo?.columnId !== col.id) {
+                        const wrap = e.currentTarget.parentElement;
+                        if (wrap) openComboFor(col.id, wrap, !hasValue);
+                      }
+                    }}
+                    onInput=${(e) => {
+                      const value = e.currentTarget.value;
+                      const wrap = e.currentTarget.parentElement;
+                      onColumnFilterChange(col.id, value, false);
+                      if (col.is_group && wrap) {
+                        openComboFor(col.id, wrap, false);
+                      }
+                    }}
+                    onKeyDown=${(e) => {
+                      if (isImeComposing(e)) return;
+                      const isThisComboOpen = col.is_group && openCombo?.columnId === col.id;
+                      if (e.key === "ArrowDown" && col.is_group) {
+                        e.preventDefault();
+                        if (!isThisComboOpen) {
+                          const wrap = e.currentTarget.parentElement;
+                          if (wrap) openComboFor(col.id, wrap, true);
+                        } else if (comboOptions.length > 0) {
+                          setComboActiveIdx((prev) => (prev + 1) % comboOptions.length);
+                        }
+                      } else if (e.key === "ArrowUp" && isThisComboOpen) {
+                        e.preventDefault();
+                        if (comboOptions.length > 0) {
+                          setComboActiveIdx((prev) => (prev - 1 + comboOptions.length) % comboOptions.length);
+                        }
+                      } else if (e.key === "Enter") {
+                        e.preventDefault();
+                        if (isThisComboOpen && comboOptions.length > 0 && comboOptions[comboActiveIdx] !== undefined) {
+                          onColumnFilterChange(col.id, comboOptions[comboActiveIdx], true);
+                          setOpenCombo(null);
+                        } else {
+                          onColumnFilterChange(col.id, e.currentTarget.value, true);
+                        }
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        if (isThisComboOpen) {
+                          setOpenCombo(null);
+                        } else if (hasValue) {
+                          onColumnFilterChange(col.id, "", true);
+                        } else {
+                          e.currentTarget.blur();
+                          scrollRef.current?.focus({ preventScroll: true });
+                        }
+                      }
+                    }}
+                  />
+                  ${hasValue &&
+                  !isEmptyActive &&
+                  html`
+                    <button
+                      type="button"
+                      class=${`header-inline-btn ${col.is_group ? "clear-shifted" : ""}`}
+                      tabIndex=${-1}
+                      aria-label="清空"
+                      onClick=${() => {
+                        onColumnFilterChange(col.id, "", true);
+                        setOpenCombo(null);
+                      }}
+                    >
+                      <${X} size=${12} />
+                    </button>
+                  `}
+                  ${col.is_group &&
+                  !isEmptyActive &&
+                  html`
+                    <button
+                      type="button"
+                      class=${`header-inline-btn header-combo-toggle ${
+                        openCombo?.columnId === col.id ? "open" : ""
+                      }`}
+                      tabIndex=${-1}
+                      aria-label="选择分组"
+                      onMouseDown=${(e) => e.preventDefault()}
+                      onClick=${(e) => {
+                        if (openCombo?.columnId === col.id && openCombo.showAll) {
+                          setOpenCombo(null);
+                          return;
+                        }
+                        const wrap = e.currentTarget.parentElement;
+                        if (wrap) openComboFor(col.id, wrap, true);
+                      }}
+                    >
+                      <${ChevronDown} size=${13} />
+                    </button>
+                  `}
+                </div>
+                <button
+                  type="button"
+                  class=${`header-empty-btn ${isEmptyActive ? "active" : ""}`}
+                  tabIndex=${-1}
+                  title=${isEmptyActive ? "已启用：仅显示本列为空的行（再次点击取消）" : "筛选本列为空的行"}
+                  onClick=${() => {
+                    if (!isEmptyActive && openCombo?.columnId === col.id) {
+                      setOpenCombo(null);
+                    }
+                    onToggleEmptyColumn(col.id);
+                  }}
+                >
+                  ∅
+                </button>
+                ${idx < columns.length - 1 &&
+                html`
+                  <div
+                    class=${`col-resizer ${draggingCol === idx ? "dragging" : ""}`}
+                    onPointerDown=${(e) => handleResizePointerDown(idx, e)}
+                  />
+                `}
+              </div>
+            `;
+          })}
+        </div>
+
+        <div class="grid-body" style=${{ height: totalHeight, width: totalWidth }}>
+          ${renderedRows}
+        </div>
+      </div>
+
+      ${openCombo &&
+      html`
+        <div
+          ref=${comboRef}
+          class="combo-menu"
+          style=${{
+            left: openCombo.left,
+            top: openCombo.top,
+            width: openCombo.width,
+            maxHeight: openCombo.maxHeight,
+          }}
+        >
+          ${Boolean(columnFilters[String(openCombo.columnId)]) &&
+          html`
+            <button
+              type="button"
+              class="combo-item combo-item-clear"
+              onMouseDown=${(e) => e.preventDefault()}
+              onClick=${() => {
+                onColumnFilterChange(openCombo.columnId, "", true);
+                setOpenCombo(null);
+              }}
+            >
+              <span class="combo-item-label">全部（清空筛选）</span>
+            </button>
+            <div class="combo-divider" />
+          `}
+          ${comboOptions.length === 0
+            ? html`<div class="combo-empty">无匹配分组</div>`
+            : comboOptions.map((option, optIdx) => {
+                const isSelected = (columnFilters[String(openCombo.columnId)] ?? "") === option;
+                const isHighlighted = optIdx === comboActiveIdx;
+                return html`
+                  <button
+                    key=${option}
+                    type="button"
+                    data-combo-idx=${optIdx}
+                    title=${option}
+                    class=${`combo-item ${isSelected ? "selected" : ""} ${
+                      isHighlighted ? "highlighted" : ""
+                    }`}
+                    onMouseEnter=${() => setComboActiveIdx(optIdx)}
+                    onMouseDown=${(e) => e.preventDefault()}
+                    onClick=${() => {
+                      onColumnFilterChange(openCombo.columnId, option, true);
+                      setOpenCombo(null);
+                    }}
+                  >
+                    <span class="combo-item-label">${option}</span>
+                    ${isSelected && html`<span class="combo-item-check">✓</span>`}
+                  </button>
+                `;
+              })}
+        </div>
+      `}
+
+      ${editing?.isGroup &&
+      editComboRect &&
+      editComboOptions.length > 0 &&
+      html`
+        <div
+          ref=${editComboRef}
+          class="combo-menu"
+          style=${{
+            left: editComboRect.left,
+            top: editComboRect.top,
+            width: editComboRect.width,
+            maxHeight: editComboRect.maxHeight,
+          }}
+          onMouseDown=${(e) => e.preventDefault()}
+        >
+          ${editComboOptions.map((option, optIdx) => {
+            const isSelected = editing.draft === option;
+            const isHighlighted = optIdx === editComboActiveIdx;
+            return html`
+              <button
+                key=${option}
+                type="button"
+                data-edit-combo-idx=${optIdx}
+                title=${option}
+                class=${`combo-item ${isSelected ? "selected" : ""} ${
+                  isHighlighted ? "highlighted" : ""
+                }`}
+                onMouseEnter=${() => setEditComboActiveIdx(optIdx)}
+                onMouseDown=${(e) => e.preventDefault()}
+                onClick=${() => void commitEdit(option)}
+              >
+                <span class="combo-item-label">${option}</span>
+                ${isSelected && html`<span class="combo-item-check">✓</span>`}
+              </button>
+            `;
+          })}
+        </div>
+      `}
+    </div>
+  `;
+}
