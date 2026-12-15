@@ -183,7 +183,7 @@ pub fn list_local_backups(paths: &AppPaths) -> CoreResult<Vec<LocalBackupInfo>> 
             items.push(info);
         }
     }
-    items.sort_by(|a, b| b.timestamp_ms.cmp(&a.timestamp_ms));
+    items.sort_by_key(|a| std::cmp::Reverse(a.timestamp_ms));
     Ok(items)
 }
 
@@ -280,22 +280,31 @@ pub fn validate_v2_sqlite(path: &Path) -> CoreResult<()> {
         return Err(CoreError::Validation("不是有效的 SQLite 数据库文件。".to_string()));
     }
 
-    let conn = if let Some(uri) = fs::canonicalize(path).ok().and_then(|abs| {
-        let mut u = Url::from_file_path(abs).ok()?;
-        u.set_query(Some("immutable=1"));
-        Some(u.to_string())
-    }) {
-        Connection::open_with_flags(
-            uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_URI,
-        )?
-    } else {
-        Connection::open_with_flags(
+    let uri_conn = fs::canonicalize(path)
+        .ok()
+        .and_then(|abs| {
+            let mut u = Url::from_file_path(abs).ok()?;
+            u.set_query(Some("immutable=1"));
+            Some(u.to_string())
+        })
+        .and_then(|uri| {
+            let c = Connection::open_with_flags(
+                uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_URI,
+            )
+            .ok()?;
+            // 立即探测一次，确保 URI 真正可读（Windows 路径前缀等情况下回退普通只读打开）。
+            c.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0)).ok()?;
+            Some(c)
+        });
+    let conn = match uri_conn {
+        Some(c) => c,
+        None => Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?
+        )?,
     };
     let qc: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
     if !qc.eq_ignore_ascii_case("ok") {
@@ -330,18 +339,22 @@ pub fn replace_database(source_sqlite: &Path, paths: &AppPaths) -> CoreResult<()
         let _ = fs::remove_file(&tmp);
         return Err(err.into());
     }
-    if let Err(err) = fs::rename(&tmp, dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-
+    // 先清理旧库的 WAL/SHM 残留，再替换主库，避免替换成功后残留日志被套用到新库。
     for suffix in SIDECAR_SUFFIXES {
         let side = PathBuf::from(format!("{}{suffix}", dest.display()));
         if side.exists() {
-            fs::remove_file(&side).map_err(|e| {
-                CoreError::Io(format!("替换后无法清理旧日志残留（{}）：{e}", side.display()))
-            })?;
+            if let Err(e) = fs::remove_file(&side) {
+                let _ = fs::remove_file(&tmp);
+                return Err(CoreError::Io(format!(
+                    "无法清理旧日志残留（{}）：{e}",
+                    side.display()
+                )));
+            }
         }
+    }
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
     }
     Ok(())
 }

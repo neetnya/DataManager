@@ -23,12 +23,19 @@ fn build_order_by(table: &TableMeta) -> String {
     let mut parts = Vec::with_capacity(sort_cols.len() + 1);
     for col in sort_cols {
         let ident = quote_ident(&col.col_name);
+        // 纯数字文本按数值比较（"2" < "10"），其余按文本比较；空值始终排最后。
+        let num = format!(
+            "({ident} IS NOT NULL AND {ident} GLOB '[0-9]*' AND {ident} NOT GLOB '*[^0-9.]*' AND {ident} NOT GLOB '*.*.*')"
+        );
+        parts.push(format!("CASE WHEN {ident} IS NULL THEN 1 ELSE 0 END"));
         if col.sort_desc {
+            parts.push(format!("CASE WHEN {num} THEN 0 ELSE 1 END DESC"));
+            parts.push(format!("CASE WHEN {num} THEN CAST({ident} AS REAL) END DESC"));
             parts.push(format!("{ident} DESC"));
         } else {
-            parts.push(format!(
-                "CASE WHEN {ident} IS NULL THEN 1 ELSE 0 END, {ident} ASC"
-            ));
+            parts.push(format!("CASE WHEN {num} THEN 0 ELSE 1 END ASC"));
+            parts.push(format!("CASE WHEN {num} THEN CAST({ident} AS REAL) END ASC"));
+            parts.push(format!("{ident} ASC"));
         }
     }
     parts.push("rid ASC".to_string());
@@ -385,10 +392,13 @@ fn apply_cell_patches_conn(
         } else {
             Some(patch.value.as_str())
         };
-        conn.execute(
+        let changed = conn.execute(
             &format!("UPDATE {phys} SET {} = ?1 WHERE rid = ?2", quote_ident(&col.col_name)),
             params![db_val, patch.row_id],
         )?;
+        if changed == 0 {
+            return Err(CoreError::Validation("目标行不存在或已被删除。".to_string()));
+        }
         let key = (patch.row_id, patch.column_id);
         if final_values.insert(key, patch.value.as_str()).is_none() {
             final_order.push(key);

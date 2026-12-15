@@ -333,16 +333,12 @@ fn opens_output_generated_by_python_migrator() {
 }
 
 fn find_python() -> Option<&'static str> {
-    for bin in ["python3", "python"] {
-        if Command::new(bin)
+    ["python3", "python"].into_iter().find(|&bin| {
+        Command::new(bin)
             .arg("--version")
             .output()
             .is_ok_and(|o| o.status.success())
-        {
-            return Some(bin);
-        }
-    }
-    None
+    })
 }
 
 #[test]
@@ -613,6 +609,9 @@ fn backup_replace_preserves_wal_on_failure_and_validates_immutably() {
 fn python_migrator_handles_duplicate_tags_whitespace_and_col_collision() {
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../scripts/migrate_v1_to_v2.py");
+    if !script.exists() {
+        return;
+    }
     let Some(python_bin) = find_python() else {
         return;
     };

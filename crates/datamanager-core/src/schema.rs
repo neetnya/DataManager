@@ -11,6 +11,27 @@ use crate::models::{
     NewColumnInput, RowTagLink, TableMeta, Tag,
 };
 
+fn unique_col_index_name(table_id: i64, col_name: &str) -> String {
+    format!("ix_u_t_{table_id}_{col_name}")
+}
+
+fn create_unique_lookup_index(conn: &Connection, table_id: i64, col_name: &str) -> CoreResult<()> {
+    let idx = quote_ident(&unique_col_index_name(table_id, col_name));
+    let phys = quote_ident(&physical_table_name(table_id));
+    let col = quote_ident(col_name);
+    conn.execute(
+        &format!("CREATE INDEX IF NOT EXISTS {idx} ON {phys}({col}) WHERE {col} IS NOT NULL AND {col} <> ''"),
+        [],
+    )?;
+    Ok(())
+}
+
+fn drop_unique_lookup_index(conn: &Connection, table_id: i64, col_name: &str) -> CoreResult<()> {
+    let idx = quote_ident(&unique_col_index_name(table_id, col_name));
+    conn.execute(&format!("DROP INDEX IF EXISTS {idx}"), [])?;
+    Ok(())
+}
+
 pub fn load_tables(conn: &Connection) -> CoreResult<Vec<TableMeta>> {
     let mut tables = Vec::new();
     let mut index_by_id = HashMap::new();
@@ -72,10 +93,49 @@ pub fn load_tables(conn: &Connection) -> CoreResult<Vec<TableMeta>> {
 }
 
 pub fn load_table(conn: &Connection, table_id: i64) -> CoreResult<TableMeta> {
-    load_tables(conn)?
-        .into_iter()
-        .find(|t| t.id == table_id)
-        .ok_or_else(|| CoreError::Validation(format!("找不到数据表（id={table_id}）。")))
+    let mut table = conn
+        .query_row(
+            "SELECT id, name, sort_order, created_at, next_col_seq FROM tables WHERE id = ?1",
+            params![table_id],
+            |r| {
+                Ok(TableMeta {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    sort_order: r.get(2)?,
+                    created_at: r.get(3)?,
+                    next_col_seq: r.get(4)?,
+                    columns: Vec::new(),
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| CoreError::Validation(format!("找不到数据表（id={table_id}）。")))?;
+    let mut stmt = conn.prepare(
+        "SELECT id, table_id, ordinal, col_name, is_quick, is_queried, is_unique, is_group,
+                is_sort, is_url, sort_desc, sort_prio, width_ratio
+         FROM columns WHERE table_id = ?1 ORDER BY ordinal, id",
+    )?;
+    let cols = stmt.query_map(params![table_id], |r| {
+        Ok(ColumnMeta {
+            id: r.get(0)?,
+            table_id: r.get(1)?,
+            ordinal: r.get(2)?,
+            col_name: r.get(3)?,
+            is_quick: r.get::<_, i64>(4)? != 0,
+            is_queried: r.get::<_, i64>(5)? != 0,
+            is_unique: r.get::<_, i64>(6)? != 0,
+            is_group: r.get::<_, i64>(7)? != 0,
+            is_sort: r.get::<_, i64>(8)? != 0,
+            is_url: r.get::<_, i64>(9)? != 0,
+            sort_desc: r.get::<_, i64>(10)? != 0,
+            sort_prio: r.get(11)?,
+            width_ratio: r.get(12)?,
+        })
+    })?;
+    for col in cols {
+        table.columns.push(col?);
+    }
+    Ok(table)
 }
 
 pub fn create_table(db: &Database, name: &str) -> CoreResult<TableMeta> {
@@ -222,6 +282,9 @@ pub fn add_column(db: &Database, table_id: i64, input: &NewColumnInput) -> CoreR
             &format!("ALTER TABLE {phys} ADD COLUMN {} TEXT", quote_ident(&col_name)),
             [],
         )?;
+        if input.is_unique {
+            create_unique_lookup_index(conn, table_id, &col_name)?;
+        }
         conn.execute(
             "UPDATE tables SET next_col_seq = ?1 WHERE id = ?2",
             params![seq + 1, table_id],
@@ -276,6 +339,7 @@ pub fn drop_column(db: &Database, table_id: i64, column_id: i64) -> CoreResult<(
             .ok_or_else(|| CoreError::Validation("找不到要删除的列。".to_string()))?;
 
         let phys = quote_ident(&physical_table_name(table_id));
+        drop_unique_lookup_index(conn, table_id, &col_name)?;
         conn.execute(
             &format!("ALTER TABLE {phys} DROP COLUMN {}", quote_ident(&col_name)),
             [],
@@ -317,6 +381,17 @@ pub fn update_columns(db: &Database, table_id: i64, updates: &[ColumnUpdateInput
     ordered.sort_by_key(|c| c.ordinal);
 
     db.with_savepoint(|conn| {
+        let total_cols: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM columns WHERE table_id = ?1",
+            params![table_id],
+            |r| r.get(0),
+        )?;
+        let distinct_ids: HashSet<i64> = updates.iter().map(|c| c.id).collect();
+        if distinct_ids.len() != updates.len() || updates.len() as i64 != total_cols {
+            return Err(CoreError::Validation(
+                "列配置与当前表结构不一致，请重新打开设置后再试。".to_string(),
+            ));
+        }
         let mut existing_map: HashMap<i64, (String, bool, bool)> = HashMap::new();
         {
             let mut stmt = conn.prepare(
@@ -393,6 +468,13 @@ pub fn update_columns(db: &Database, table_id: i64, updates: &[ColumnUpdateInput
                     params![table_id, col.id],
                 )?;
                 purged_any_group = true;
+            }
+            if let Some((col_name, _, was_unique)) = existing_map.get(&col.id) {
+                if !was_unique && col.is_unique {
+                    create_unique_lookup_index(conn, table_id, col_name)?;
+                } else if *was_unique && !col.is_unique {
+                    drop_unique_lookup_index(conn, table_id, col_name)?;
+                }
             }
         }
         drop(stmt);

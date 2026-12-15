@@ -206,6 +206,13 @@ impl WebDavClient {
         if segments.is_empty() {
             return Ok(());
         }
+        // 目录已存在时直接返回，省去逐级 PROPFIND。
+        if self
+            .directory_exists(&segments.join("/"), cancel.clone())
+            .await?
+        {
+            return Ok(());
+        }
         let mkcol = Method::from_bytes(b"MKCOL").unwrap();
         let mut current = String::new();
         for seg in segments {
@@ -319,7 +326,7 @@ impl WebDavClient {
                 timestamp_ms: ts_ms,
             });
         }
-        backups.sort_by(|a, b| b.timestamp_ms.cmp(&a.timestamp_ms));
+        backups.sort_by_key(|a| std::cmp::Reverse(a.timestamp_ms));
         Ok(backups)
     }
 

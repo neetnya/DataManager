@@ -183,8 +183,15 @@ impl Database {
         self.conn.execute_batch(&format!("SAVEPOINT {name}"))?;
         match f(&self.conn) {
             Ok(val) => {
-                self.conn
-                    .execute_batch(&format!("RELEASE SAVEPOINT {name}"))?;
+                if let Err(err) = self
+                    .conn
+                    .execute_batch(&format!("RELEASE SAVEPOINT {name}"))
+                {
+                    let _ = self.conn.execute_batch(&format!(
+                        "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"
+                    ));
+                    return Err(err.into());
+                }
                 Ok(val)
             }
             Err(err) => {
