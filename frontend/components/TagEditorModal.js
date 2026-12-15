@@ -1,6 +1,7 @@
 import { Fragment, html, useEffect, useMemo, useRef, useState } from "../lib/html.js";
 import { Trash2, X } from "../lib/icons.js";
 import { errorMessage, splitGroupValues } from "../lib/api.js";
+import { useModalStack } from "../lib/modalStack.js";
 
 const ALL_GROUP_SCOPE = "__ALL__";
 
@@ -46,6 +47,7 @@ export function TagEditorModal({
   const [newName, setNewName] = useState("");
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const inputRef = useRef(null);
 
   useEffect(() => {
@@ -63,16 +65,7 @@ export function TagEditorModal({
     inputRef.current?.focus();
   }, []);
 
-  useEffect(() => {
-    const onKey = (e) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [onClose]);
+  useModalStack({ close: onClose });
 
   const activeGroupValues = useMemo(() => {
     if (!isGroup) return [];
@@ -126,7 +119,8 @@ export function TagEditorModal({
   const canAttach = isGroup ? activeGroupValues.length > 0 : rowIds.length > 0;
 
   const runAction = async (fn) => {
-    if (busy) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -134,6 +128,7 @@ export function TagEditorModal({
     } catch (err) {
       setError(errorMessage(err));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };

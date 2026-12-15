@@ -16,6 +16,7 @@ import { RowEditorModal } from "./components/RowEditorModal.js";
 import { SettingsModal } from "./components/SettingsModal.js";
 import { TagBar } from "./components/TagBar.js";
 import { TagEditorModal } from "./components/TagEditorModal.js";
+import { memoShallow } from "./lib/memo.js";
 import {
   DEFAULT_GRID_CONFIG,
   api,
@@ -27,6 +28,43 @@ import {
 } from "./lib/api.js";
 
 const MAX_UNDO = 10;
+
+// 拖动 DataGrid / TagBar 的 props 未变时跳过重渲染（Toast、弹窗变化不再波及表格）
+const MemoDataGrid = memoShallow(DataGrid);
+const MemoTagBar = memoShallow(TagBar);
+
+function useStableCallback(fn) {
+  const ref = useRef(fn);
+  ref.current = fn;
+  return useCallback((...args) => ref.current(...args), []);
+}
+
+// 独立的 Toast 组件：toast 文案变化只重渲染自身，不触发 App / DataGrid 重渲染
+function ToastHost({ apiRef }) {
+  const [msg, setMsg] = useState(null);
+  const timerRef = useRef(null);
+  useEffect(() => {
+    apiRef.current = {
+      show: (text) => {
+        setMsg(text);
+        if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+        timerRef.current = window.setTimeout(() => {
+          timerRef.current = null;
+          setMsg(null);
+        }, 1800);
+      },
+    };
+    return () => {
+      apiRef.current = null;
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, [apiRef]);
+  return msg ? html`<div class="toast">${msg}</div>` : null;
+}
+
+function columnsSignature(columns) {
+  return JSON.stringify((columns ?? []).map((c) => ({ ...c, width_ratio: null })));
+}
 
 function applyGridAppearance(grid) {
   const root = document.documentElement;
@@ -58,9 +96,14 @@ export default function App() {
   const gridRef = useRef(null);
   const filterTimerRef = useRef(null);
   const widthTimerRef = useRef(null);
-  const toastTimerRef = useRef(null);
+  const toastApiRef = useRef(null);
   const loadSeqRef = useRef(0);
   const undoBusyRef = useRef(false);
+  const themeBusyRef = useRef(false);
+  const pendingWidthsRef = useRef(new Map());
+  const dialogQueueRef = useRef([]);
+  const dialogActiveRef = useRef(null);
+  const dialogIdRef = useRef(0);
 
   const [ready, setReady] = useState(false);
   const [tables, setTables] = useState([]);
@@ -76,7 +119,6 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [rowEditorState, setRowEditorState] = useState(null);
   const [tagTarget, setTagTarget] = useState(null);
-  const [toast, setToast] = useState(null);
   const [contextMenu, setContextMenu] = useState(null);
   const [dialog, setDialog] = useState(null);
   const [inputDialog, setInputDialog] = useState(null);
@@ -89,36 +131,67 @@ export default function App() {
   displayOrderRef.current = displayOrder;
   const undoStackRef = useRef(undoStack);
   undoStackRef.current = undoStack;
+  const gridConfigRef = useRef(activeGridConfig);
+  gridConfigRef.current = activeGridConfig;
+  const tablesRef = useRef(tables);
+  tablesRef.current = tables;
+  const viewRowsRef = useRef(view.rows);
+  viewRowsRef.current = view.rows;
+
+  const flushPendingWidths = useCallback(async () => {
+    if (widthTimerRef.current !== null) {
+      window.clearTimeout(widthTimerRef.current);
+      widthTimerRef.current = null;
+    }
+    const pending = pendingWidthsRef.current;
+    if (pending.size === 0) return;
+    const entries = Array.from(pending.entries());
+    pending.clear();
+    const results = await Promise.allSettled(
+      entries.map(([tid, widths]) => api.saveColumnWidths(tid, widths)),
+    );
+    if (results.some((r) => r.status === "rejected")) {
+      showToast("列宽保存失败");
+    }
+  }, [showToast]);
+
+  const flushPendingWidthsRef = useRef(flushPendingWidths);
+  flushPendingWidthsRef.current = flushPendingWidths;
 
   useEffect(() => {
     return () => {
       if (filterTimerRef.current !== null) window.clearTimeout(filterTimerRef.current);
-      if (widthTimerRef.current !== null) window.clearTimeout(widthTimerRef.current);
-      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      void flushPendingWidthsRef.current();
     };
   }, []);
 
   const showToast = useCallback((msg) => {
-    setToast(msg);
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current);
-    }
-    toastTimerRef.current = window.setTimeout(() => {
-      setToast(null);
-      toastTimerRef.current = null;
-    }, 1800);
+    toastApiRef.current?.show(msg);
   }, []);
 
+  // 弹窗队列：同一时间只显示一个，alert 不会取消正在等待的 confirm（排队依次显示）
   const promptActions = useCallback(
     (title, message, actions) =>
       new Promise((resolve) => {
-        setDialog((prev) => {
-          if (prev) prev.resolve("cancel");
-          return { title, message, actions, resolve };
-        });
+        const item = { id: ++dialogIdRef.current, title, message, actions, resolve };
+        if (dialogActiveRef.current) {
+          dialogQueueRef.current.push(item);
+        } else {
+          dialogActiveRef.current = item;
+          setDialog(item);
+        }
       }),
     [],
   );
+
+  const closeDialog = useCallback((actionId) => {
+    const cur = dialogActiveRef.current;
+    if (!cur) return;
+    const next = dialogQueueRef.current.shift() ?? null;
+    dialogActiveRef.current = next;
+    setDialog(next);
+    cur.resolve(actionId);
+  }, []);
 
   const showAlert = useCallback(
     (title, message) => {
@@ -140,10 +213,12 @@ export default function App() {
 
   const fetchTableView = useCallback(
     async (tableId, querySpec, resetSort) => {
+      // 返回 null 表示：已过期（切表/被新请求取代）或加载失败；返回对象（rows 可为空）才代表真实结果。
+      if (tableId !== activeTableIdRef.current) return null;
       const seq = ++loadSeqRef.current;
       try {
         const data = await api.loadTableView(tableId, querySpec, resetSort);
-        if (seq !== loadSeqRef.current) return null;
+        if (seq !== loadSeqRef.current || tableId !== activeTableIdRef.current) return null;
         setView(data);
         const visibleIds = new Set(data.rows.map((r) => r.rid));
         setSelectedRowIds((prev) => {
@@ -162,17 +237,24 @@ export default function App() {
         } else {
           setDisplayOrder((prev) => {
             if (prev.length === 0) return data.rows.map((r) => r.rid);
-            const known = new Set(prev);
+            // 未筛选时 data.rows 即全部行：清理已不存在的 rid；筛选时保留隐藏行的位置
+            let base = prev;
+            if (!data.filtered) {
+              const present = new Set(data.rows.map((r) => r.rid));
+              const pruned = prev.filter((id) => present.has(id));
+              if (pruned.length !== prev.length) base = pruned;
+            }
+            const known = new Set(base);
             const appended = [];
             for (const row of data.rows) {
               if (!known.has(row.rid)) appended.push(row.rid);
             }
-            return appended.length > 0 ? [...prev, ...appended] : prev;
+            return appended.length > 0 ? [...base, ...appended] : base;
           });
         }
         return data;
       } catch (err) {
-        if (seq === loadSeqRef.current) {
+        if (seq === loadSeqRef.current && tableId === activeTableIdRef.current) {
           showAlert("加载数据失败", errorMessage(err));
         }
         return null;
@@ -187,6 +269,10 @@ export default function App() {
         window.clearTimeout(filterTimerRef.current);
         filterTimerRef.current = null;
       }
+      // 切表前先把待保存的列宽落盘（不丢弃）
+      void flushPendingWidthsRef.current();
+      const seq = ++loadSeqRef.current;
+      void seq;
       const nextSpec = emptyQuerySpec();
       setActiveTableId(tableId);
       activeTableIdRef.current = tableId;
@@ -328,7 +414,7 @@ export default function App() {
         }
         if (activeTableIdRef.current !== tableId) return;
         setUndoStack((prev) => {
-          const next = prev.slice(0, -1);
+          const next = prev.filter((item) => item !== entry);
           undoStackRef.current = next;
           return next;
         });
@@ -337,9 +423,19 @@ export default function App() {
       } else {
         await api.restoreDeletedRows(tableId, entry.snapshot);
         if (activeTableIdRef.current !== tableId) return;
-        setDisplayOrder(entry.previousOrder);
+        setDisplayOrder((prev) => {
+          const base = [...entry.previousOrder];
+          const seen = new Set(base);
+          for (const id of prev) {
+            if (!seen.has(id)) {
+              seen.add(id);
+              base.push(id);
+            }
+          }
+          return base;
+        });
         setUndoStack((prev) => {
-          const next = prev.slice(0, -1);
+          const next = prev.filter((item) => item !== entry);
           undoStackRef.current = next;
           return next;
         });
@@ -375,12 +471,22 @@ export default function App() {
     handleOpenEditRow: () => {},
   });
 
+  const hasModal = Boolean(
+    settingsOpen || rowEditorState || tagTarget || dialog || inputDialog || contextMenu,
+  );
+
+  useEffect(() => {
+    document.body.classList.toggle("modal-open", hasModal);
+    return () => {
+      document.body.classList.remove("modal-open");
+    };
+  }, [hasModal]);
+
   useEffect(() => {
     const onKeyDown = (e) => {
       const mod = e.ctrlKey || e.metaKey;
-      const lower = e.key.toLowerCase();
+      const lower = (e.key || "").toLowerCase();
       const target = e.target;
-      const hasModal = Boolean(settingsOpen || rowEditorState || tagTarget || dialog || inputDialog);
       const isCellEditing = Boolean(target?.classList?.contains?.("cell-editor"));
       const isTextInput = Boolean(
         target &&
@@ -404,7 +510,7 @@ export default function App() {
       if (hasModal) return;
 
       if (mod && e.shiftKey && !e.altKey && lower === "c") {
-        if (isCellEditing) return;
+        if (isTextInput) return;
         if (shortcutsRef.current.filteredActive) {
           e.preventDefault();
           shortcutsRef.current.handleClearFilters();
@@ -439,7 +545,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [dialog, handleUndo, inputDialog, rowEditorState, settingsOpen, tagTarget]);
+  }, [handleUndo, hasModal]);
 
   const scheduleFilterQuery = useCallback(
     (nextSpec, immediate) => {
@@ -550,34 +656,47 @@ export default function App() {
   );
 
   const handleCommitCellEdit = useCallback(
-    async (patches) => {
-      const table = activeTable;
+    async (patches, options = {}) => {
+      const table = tablesRef.current.find((t) => t.id === activeTableIdRef.current) ?? null;
       if (!table || patches.length === 0) return;
       const colIdxById = new Map();
       table.columns.forEach((c, idx) => colIdxById.set(c.id, idx));
       const rowById = new Map();
-      view.rows.forEach((r) => rowById.set(r.rid, r));
+      viewRowsRef.current.forEach((r) => rowById.set(r.rid, r));
 
       const revertPatches = [];
+      let skipped = 0;
       for (const p of patches) {
         const row = rowById.get(p.row_id);
         const colIdx = colIdxById.get(p.column_id);
-        if (!row || colIdx === undefined) continue;
+        if (!row || colIdx === undefined) {
+          skipped += 1;
+          continue;
+        }
         revertPatches.push({
           row_id: p.row_id,
           column_id: p.column_id,
           value: row.values[colIdx] ?? "",
         });
       }
+      if (skipped > 0) {
+        console.warn(`[DataManager] ${skipped} cell patch(es) had no local snapshot for undo`);
+      }
       try {
         const purgedGroupTags = await api.updateCellsBatch(table.id, patches);
-        pushUndo({ kind: "cells", revertPatches, purgedGroupTags });
+        if (activeTableIdRef.current !== table.id) return;
+        if (revertPatches.length > 0 || purgedGroupTags.length > 0) {
+          pushUndo({ kind: "cells", revertPatches, purgedGroupTags });
+        }
         await fetchTableView(table.id, specRef.current, false);
       } catch (err) {
+        if (options.rethrow) {
+          throw err;
+        }
         showAlert("保存单元格失败", errorMessage(err));
       }
     },
-    [activeTable, fetchTableView, pushUndo, showAlert, view.rows],
+    [fetchTableView, pushUndo, showAlert],
   );
 
   const handleDeleteSelected = useCallback(async () => {
@@ -599,10 +718,12 @@ export default function App() {
     try {
       const snapshot = await api.deleteRows(tableId, targetIds);
       if (snapshot.deleted_rows.length === 0) return;
+      if (activeTableIdRef.current !== tableId) return;
       pushUndo({ kind: "delete_rows", snapshot, previousOrder: prevOrder });
       setDisplayOrder((prev) => prev.filter((id) => !removedSet.has(id)));
       const nextData = await fetchTableView(tableId, specRef.current, false);
-      const remaining = (nextData?.rows ?? []).filter((r) => !removedSet.has(r.rid));
+      if (!nextData || activeTableIdRef.current !== tableId) return;
+      const remaining = nextData.rows.filter((r) => !removedSet.has(r.rid));
       if (remaining.length === 0) {
         setFocusedCell(null);
         setSelectedRowIds(new Set());
@@ -687,7 +808,7 @@ export default function App() {
         }
       });
       if (patches.length === 0) return;
-      await handleCommitCellEdit(patches);
+      await handleCommitCellEdit(patches, { rethrow: true });
     },
     [activeTable, handleCommitCellEdit, orderedRows],
   );
@@ -777,10 +898,18 @@ export default function App() {
             id: "clear",
             label: "移除标签",
             onSelect: () => {
-              void api
-                .clearTagUsages(tableId, tag.id)
-                .then(() => fetchTableView(tableId, specRef.current, false))
-                .catch((err) => showAlert("移除标签失败", errorMessage(err)));
+              void (async () => {
+                try {
+                  await api.clearTagUsages(tableId, tag.id);
+                  if (specRef.current.tag_filter === tag.name) {
+                    const nextSpec = { ...specRef.current, tag_filter: null };
+                    setSpec(nextSpec);
+                    specRef.current = nextSpec;
+                  }
+                } finally {
+                  await fetchTableView(tableId, specRef.current, false);
+                }
+              })().catch((err) => showAlert("移除标签失败", errorMessage(err)));
             },
           },
           { type: "separator", id: "sep" },
@@ -884,10 +1013,13 @@ export default function App() {
                 : `移除标签：${t.name}`,
             onSelect: () => {
               void (async () => {
-                for (const part of matchedParts) {
-                  await api.removeGroupTag(tableId, col.id, part, t.id);
+                try {
+                  for (const part of matchedParts) {
+                    await api.removeGroupTag(tableId, col.id, part, t.id);
+                  }
+                } finally {
+                  await fetchTableView(tableId, specRef.current, false);
                 }
-                await fetchTableView(tableId, specRef.current, false);
               })().catch((err) => showAlert("移除标签失败", errorMessage(err)));
             },
           });
@@ -918,10 +1050,13 @@ export default function App() {
                 : `移除标签：${t.name}`,
             onSelect: () => {
               void (async () => {
-                for (const rid of matchedRowIds) {
-                  await api.removeRowTag(tableId, rid, t.id);
+                try {
+                  for (const rid of matchedRowIds) {
+                    await api.removeRowTag(tableId, rid, t.id);
+                  }
+                } finally {
+                  await fetchTableView(tableId, specRef.current, false);
                 }
-                await fetchTableView(tableId, specRef.current, false);
               })().catch((err) => showAlert("移除标签失败", errorMessage(err)));
             },
           });
@@ -1021,23 +1156,23 @@ export default function App() {
           : t,
       ),
     );
+    pendingWidthsRef.current.set(tableId, widths);
     if (widthTimerRef.current !== null) window.clearTimeout(widthTimerRef.current);
     widthTimerRef.current = window.setTimeout(() => {
       widthTimerRef.current = null;
-      void api.saveColumnWidths(tableId, widths).catch(() => undefined);
+      void flushPendingWidthsRef.current();
     }, 250);
   }, []);
 
-  const handleOpenSettings = useCallback(() => {
-    if (widthTimerRef.current !== null) {
-      window.clearTimeout(widthTimerRef.current);
-      widthTimerRef.current = null;
-    }
+  const handleOpenSettings = useCallback(async () => {
+    await flushPendingWidthsRef.current();
     setSettingsOpen(true);
   }, []);
 
   const handleToggleTheme = useCallback(async () => {
-    const prevGrid = activeGridConfig;
+    if (themeBusyRef.current) return;
+    themeBusyRef.current = true;
+    const prevGrid = gridConfigRef.current;
     const nextTheme = prevGrid.theme === "dark" ? "light" : "dark";
     const nextGrid = { ...prevGrid, theme: nextTheme };
     setActiveGridConfig(nextGrid);
@@ -1045,14 +1180,22 @@ export default function App() {
     try {
       await api.saveTheme(nextTheme);
     } catch {
-      setActiveGridConfig(prevGrid);
-      applyGridAppearance(prevGrid);
+      setActiveGridConfig((cur) => {
+        const reverted = { ...cur, theme: prevGrid.theme };
+        applyGridAppearance(reverted);
+        return reverted;
+      });
       showToast("主题保存失败");
+    } finally {
+      themeBusyRef.current = false;
     }
-  }, [activeGridConfig, showToast]);
+  }, [showToast]);
 
   const handleSettingsCommitted = useCallback(
     (payload, preferredTableId) => {
+      const prevActiveId = activeTableIdRef.current;
+      const prevTable = tablesRef.current.find((t) => t.id === prevActiveId) ?? null;
+      const prevSep = gridConfigRef.current.group_separator;
       setSettingsOpen(false);
       setTables(payload.tables);
       setActiveGridConfig(payload.config.grid);
@@ -1060,13 +1203,26 @@ export default function App() {
       const nextId =
         preferredTableId !== null && payload.tables.some((t) => t.id === preferredTableId)
           ? preferredTableId
-          : activeTableIdRef.current !== null &&
-              payload.tables.some((t) => t.id === activeTableIdRef.current)
-            ? activeTableIdRef.current
+          : prevActiveId !== null && payload.tables.some((t) => t.id === prevActiveId)
+            ? prevActiveId
             : (payload.tables[0]?.id ?? null);
+      const nextTable = payload.tables.find((t) => t.id === nextId) ?? null;
+      const sameTable = nextId !== null && nextId === prevActiveId && prevTable && nextTable;
+      const sameColumns =
+        sameTable && columnsSignature(prevTable.columns) === columnsSignature(nextTable.columns);
+      const sameSep = prevSep === payload.config.grid.group_separator;
+      if (sameTable && sameColumns && sameSep) {
+        // 仅改了外观或其它表，保留当前筛选/选区/撤销栈
+        return;
+      }
+      if (sameTable && sameColumns && !sameSep) {
+        // 仅分隔符变化，刷新视图即可，不必清空选区与撤销栈
+        void fetchTableView(nextId, specRef.current, false);
+        return;
+      }
       void switchTable(nextId);
     },
-    [switchTable],
+    [fetchTableView, switchTable],
   );
 
   const handleSettingsDiscarded = useCallback((payload) => {
@@ -1076,12 +1232,31 @@ export default function App() {
     applyGridAppearance(payload.config.grid);
   }, []);
 
+  const stableSelectionChange = useStableCallback((focused, selected) => {
+    setFocusedCell(focused);
+    setSelectedRowIds(selected);
+  });
+  const stableDeleteSelected = useStableCallback(() => {
+    void handleDeleteSelected();
+  });
+  const stableOpenUrl = useStableCallback((url) => {
+    void api.openUrl(url).catch((err) => showAlert("打开链接失败", errorMessage(err)));
+  });
+  const stableCellContextMenu = useStableCallback((e, row, colIndex, col) => {
+    handleCellContextMenu(e, row, colIndex, col);
+  });
+  const stableEditRow = useStableCallback(() => {
+    handleOpenEditRow();
+  });
+  const stableGridAlert = useStableCallback((title, msg) => {
+    showAlert(title, msg);
+  });
+
   const canQuickQuery = hasQuickQueryPair(activeTable);
   const filteredActive = hasAnyFilter(spec);
   const canAddRow = Boolean(activeTable && activeTable.columns.length > 0);
-  const focusedVisible = Boolean(
-    focusedCell && orderedRows.some((r) => r.rid === focusedCell.rowId),
-  );
+  const orderedRowIdSet = useMemo(() => new Set(orderedRows.map((r) => r.rid)), [orderedRows]);
+  const focusedVisible = Boolean(focusedCell && orderedRowIdSet.has(focusedCell.rowId));
   const canTag = Boolean(activeTable && focusedVisible);
   const canDelete = Boolean(activeTable && (selectedRowIds.size > 0 || focusedVisible));
 
@@ -1202,13 +1377,13 @@ export default function App() {
               ? html`<div class="workspace-empty">当前表暂无列</div>`
               : html`
                   <${Fragment}>
-                    <${TagBar}
+                    <${MemoTagBar}
                       tags=${view.tag_summaries}
                       activeTag=${spec.tag_filter}
                       onToggleTag=${handleToggleTagFilter}
                       onTagContextMenu=${handleTagContextMenu}
                     />
-                    <${DataGrid}
+                    <${MemoDataGrid}
                       apiRef=${gridRef}
                       tableId=${activeTable.id}
                       columns=${activeTable.columns}
@@ -1226,22 +1401,16 @@ export default function App() {
                       groupTags=${view.group_tags}
                       focusedCell=${focusedCell}
                       selectedRowIds=${selectedRowIds}
-                      onSelectionChange=${(focused, selected) => {
-                        setFocusedCell(focused);
-                        setSelectedRowIds(selected);
-                      }}
+                      onSelectionChange=${stableSelectionChange}
                       onColumnFilterChange=${handleColumnFilterChange}
                       onToggleEmptyColumn=${handleToggleEmptyColumn}
                       onCommitCellEdit=${handleCommitCellEdit}
-                      onDeleteSelected=${() => void handleDeleteSelected()}
-                      onOpenUrl=${(url) => {
-                        void api
-                          .openUrl(url)
-                          .catch((err) => showAlert("打开链接失败", errorMessage(err)));
-                      }}
+                      onDeleteSelected=${stableDeleteSelected}
+                      onOpenUrl=${stableOpenUrl}
                       onSaveColumnWidths=${handleSaveColumnWidths}
-                      onCellContextMenu=${handleCellContextMenu}
-                      onEditRow=${() => handleOpenEditRow()}
+                      onCellContextMenu=${stableCellContextMenu}
+                      onEditRow=${stableEditRow}
+                      onAlert=${stableGridAlert}
                     />
                     <footer class="status-bar">
                       <div class="status-bar-group">
@@ -1285,28 +1454,44 @@ export default function App() {
           view=${view}
           groupSeparator=${activeGridConfig.group_separator}
           onAddRowTags=${async (rowIds, name) => {
-            for (const rid of rowIds) {
-              await api.addRowTag(activeTable.id, rid, name);
+            const tid = activeTable.id;
+            try {
+              for (const rid of rowIds) {
+                await api.addRowTag(tid, rid, name);
+              }
+            } finally {
+              await fetchTableView(tid, specRef.current, false);
             }
-            await fetchTableView(activeTable.id, specRef.current, false);
           }}
           onRemoveRowTags=${async (rowIds, tagId) => {
-            for (const rid of rowIds) {
-              await api.removeRowTag(activeTable.id, rid, tagId);
+            const tid = activeTable.id;
+            try {
+              for (const rid of rowIds) {
+                await api.removeRowTag(tid, rid, tagId);
+              }
+            } finally {
+              await fetchTableView(tid, specRef.current, false);
             }
-            await fetchTableView(activeTable.id, specRef.current, false);
           }}
           onAddGroupTags=${async (colId, groupValues, name) => {
-            for (const gv of groupValues) {
-              await api.addGroupTag(activeTable.id, colId, gv, name);
+            const tid = activeTable.id;
+            try {
+              for (const gv of groupValues) {
+                await api.addGroupTag(tid, colId, gv, name);
+              }
+            } finally {
+              await fetchTableView(tid, specRef.current, false);
             }
-            await fetchTableView(activeTable.id, specRef.current, false);
           }}
           onRemoveGroupTags=${async (colId, groupValues, tagId) => {
-            for (const gv of groupValues) {
-              await api.removeGroupTag(activeTable.id, colId, gv, tagId);
+            const tid = activeTable.id;
+            try {
+              for (const gv of groupValues) {
+                await api.removeGroupTag(tid, colId, gv, tagId);
+              }
+            } finally {
+              await fetchTableView(tid, specRef.current, false);
             }
-            await fetchTableView(activeTable.id, specRef.current, false);
           }}
           onDeleteTag=${handleDeleteTagWithConfirm}
           onClose=${() => setTagTarget(null)}
@@ -1340,19 +1525,12 @@ export default function App() {
       ${dialog &&
       html`
         <${ConfirmDialog}
+          key=${dialog.id}
           title=${dialog.title}
           message=${dialog.message}
           actions=${dialog.actions}
-          onAction=${(id) => {
-            const { resolve } = dialog;
-            setDialog(null);
-            resolve(id);
-          }}
-          onCancel=${() => {
-            const { resolve } = dialog;
-            setDialog(null);
-            resolve("cancel");
-          }}
+          onAction=${closeDialog}
+          onCancel=${() => closeDialog("cancel")}
         />
       `}
 
@@ -1367,7 +1545,7 @@ export default function App() {
         />
       `}
 
-      ${toast && html`<div class="toast">${toast}</div>`}
+      <${ToastHost} apiRef=${toastApiRef} />
     </div>
   `;
 }

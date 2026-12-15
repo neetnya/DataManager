@@ -1,6 +1,7 @@
 import { html, useEffect, useRef, useState } from "../lib/html.js";
 import { X } from "../lib/icons.js";
 import { columnDisplayName, errorMessage } from "../lib/api.js";
+import { useModalStack } from "../lib/modalStack.js";
 
 export function RowEditorModal({
   mode = "add",
@@ -17,6 +18,7 @@ export function RowEditorModal({
   const [addedCount, setAddedCount] = useState(0);
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const firstRef = useRef(null);
 
   useEffect(() => {
@@ -26,19 +28,11 @@ export function RowEditorModal({
     }
   }, [isEdit]);
 
-  useEffect(() => {
-    const onKey = (e) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [onClose]);
+  useModalStack({ close: onClose });
 
   const submitForm = async (keepOpen) => {
-    if (busy) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -53,6 +47,7 @@ export function RowEditorModal({
     } catch (err) {
       setError(errorMessage(err));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };

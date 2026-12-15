@@ -1,17 +1,28 @@
 import { html, useEffect, useLayoutEffect, useRef, useState } from "../lib/html.js";
 import { X } from "../lib/icons.js";
+import { errorMessage } from "../lib/api.js";
+import { useModalStack } from "../lib/modalStack.js";
 
 export function ConfirmDialog({ title, message, actions, onAction, onCancel }) {
+  const primaryRef = useRef(null);
+  const primaryId = (actions.find((a) => a.variant === "primary") ?? actions.find((a) => a.variant === "danger") ?? actions[actions.length - 1])?.id;
+
+  useModalStack({
+    close: onCancel,
+    enter: () => {
+      if (primaryId !== undefined) onAction(primaryId);
+    },
+  });
+
   useEffect(() => {
-    const onKey = (e) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onCancel();
+    const prev = document.activeElement;
+    primaryRef.current?.focus();
+    return () => {
+      if (prev && typeof prev.focus === "function" && document.contains(prev)) {
+        prev.focus();
       }
     };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [onCancel]);
+  }, []);
 
   return html`
     <div class="modal-backdrop high" onMouseDown=${onCancel}>
@@ -40,6 +51,7 @@ export function ConfirmDialog({ title, message, actions, onAction, onCancel }) {
             (act) => html`
               <button
                 key=${act.id}
+                ref=${act.id === primaryId ? primaryRef : undefined}
                 type="button"
                 class=${`btn ${
                   act.variant === "primary"
@@ -72,6 +84,7 @@ export function InputDialog({
   const [value, setValue] = useState(initialValue);
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const inputRef = useRef(null);
 
   useEffect(() => {
@@ -79,20 +92,12 @@ export function InputDialog({
     inputRef.current?.select();
   }, []);
 
-  useEffect(() => {
-    const onKey = (e) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onCancel();
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [onCancel]);
+  useModalStack({ close: onCancel });
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (busy) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -100,7 +105,10 @@ export function InputDialog({
       if (err) {
         setError(err);
       }
+    } catch (err) {
+      setError(errorMessage(err));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -165,27 +173,24 @@ export function ContextMenu({ x, y, entries, onClose }) {
     setPos({ left, top });
   }, [x, y, entries]);
 
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  useModalStack({ close: () => onCloseRef.current() });
+
   useEffect(() => {
+    const close = () => onCloseRef.current();
     const onDown = (e) => {
-      if (menuRef.current && !menuRef.current.contains(e.target)) {
-        onClose();
-      }
+      if (menuRef.current && !menuRef.current.contains(e.target)) close();
     };
-    const onKey = (e) => {
-      if (e.key === "Escape") onClose();
-    };
-    const onScroll = () => onClose();
     window.addEventListener("mousedown", onDown, true);
-    window.addEventListener("keydown", onKey, true);
-    window.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", onScroll);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("resize", close);
     return () => {
       window.removeEventListener("mousedown", onDown, true);
-      window.removeEventListener("keydown", onKey, true);
-      window.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", onScroll);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("resize", close);
     };
-  }, [onClose]);
+  }, []);
 
   return html`
     <div

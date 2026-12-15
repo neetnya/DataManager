@@ -1,4 +1,4 @@
-import { h, Fragment, render } from "../vendor/preact.module.js";
+import { h, Fragment, render, Component } from "../vendor/preact.module.js";
 import htm from "../vendor/htm.module.js";
 
 export {
@@ -11,5 +11,5 @@ export {
   useState,
 } from "../vendor/hooks.module.js";
 
-export { h, Fragment, render };
+export { h, Fragment, render, Component };
 export const html = htm.bind(h);
