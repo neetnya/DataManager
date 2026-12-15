@@ -17,36 +17,117 @@ const MIN_COL_WIDTH = 76;
 const HEADER_HEIGHT = 36;
 const OVERSCAN = 14;
 
+// 读取失败返回 null；读取成功但为空返回 ""
 async function readClipboardSafe() {
   try {
     return (await readClipboardText()) ?? "";
   } catch {
-    if (navigator.clipboard?.readText) {
-      return await navigator.clipboard.readText();
+    try {
+      if (navigator.clipboard?.readText) {
+        return (await navigator.clipboard.readText()) ?? "";
+      }
+    } catch {
+      // fallthrough
     }
-    return "";
+    return null;
   }
 }
 
 async function writeClipboardSafe(text) {
   try {
     await writeClipboardText(text);
-  } catch {
+  } catch (err) {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(text);
+    } else {
+      throw err;
     }
   }
 }
 
+// 含制表符/换行/引号的单元格以 CSV 风格加引号
+function formatClipboardCell(value) {
+  const s = value ?? "";
+  if (/[\t\r\n"]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+// 解析 TSV（支持 CSV 风格引号包裹的多行单元格）
 function parseClipboardMatrix(raw) {
   if (raw.length === 0) {
     return [[""]];
   }
-  const lines = raw.split(/\r\n|\n|\r/);
-  if (lines.length > 1 && lines[lines.length - 1] === "") {
-    lines.pop();
+  const rows = [];
+  let row = [];
+  let cell = "";
+  let i = 0;
+  const n = raw.length;
+  let atCellStart = true;
+  while (i < n) {
+    const ch = raw[i];
+    if (atCellStart && ch === '"') {
+      // 引号单元格
+      i += 1;
+      let closed = false;
+      while (i < n) {
+        if (raw[i] === '"') {
+          if (raw[i + 1] === '"') {
+            cell += '"';
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        cell += raw[i];
+        i += 1;
+      }
+      atCellStart = false;
+      if (!closed) continue;
+      // 引号之后应为分隔符/换行/结尾；否则把剩余字符按普通文本追加
+      continue;
+    }
+    if (ch === "\t") {
+      row.push(cell);
+      cell = "";
+      atCellStart = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "\r" || ch === "\n") {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = "";
+      atCellStart = true;
+      if (ch === "\r" && raw[i + 1] === "\n") i += 1;
+      i += 1;
+      continue;
+    }
+    cell += ch;
+    atCellStart = false;
+    i += 1;
   }
-  return lines.map((line) => line.split("\t"));
+  if (!atCellStart || cell !== "" || row.length > 0) {
+    row.push(cell);
+    rows.push(row);
+  }
+  return rows.length > 0 ? rows : [[""]];
+}
+
+const groupSplitCache = new Map();
+function splitGroupValuesCached(val, sep) {
+  const key = `${sep ?? ""}\u0001${val}`;
+  let parts = groupSplitCache.get(key);
+  if (!parts) {
+    parts = splitGroupValues(val, sep);
+    if (groupSplitCache.size > 5000) groupSplitCache.clear();
+    groupSplitCache.set(key, parts);
+  }
+  return parts;
 }
 
 function computePixelWidths(columns, availableWidth) {
@@ -151,6 +232,7 @@ export function DataGrid({
   onSaveColumnWidths,
   onCellContextMenu,
   onEditRow,
+  onAlert,
 }) {
   const scrollRef = useRef(null);
   const editorRef = useRef(null);
@@ -162,10 +244,32 @@ export function DataGrid({
   const editComboRef = useRef(null);
   const editCommittedRef = useRef(false);
   const resizeCleanupRef = useRef(null);
+  const latestRef = useRef({});
+  const editingRef = useRef(null);
+  const scrollRafRef = useRef(0);
+  const widthsTokenRef = useRef(0);
+  const dragApplyRef = useRef(null);
+  const onAlertRef = useRef(onAlert);
+  onAlertRef.current = onAlert;
+
+  const reportError = useCallback((err, prefix) => {
+    const title = prefix || "操作失败";
+    const detail = String(err?.message ?? err);
+    if (typeof onAlertRef.current === "function") {
+      try {
+        onAlertRef.current(title, detail);
+        return;
+      } catch {
+        // fallthrough
+      }
+    }
+    console.warn(`${title}：${detail}`, err);
+  }, []);
 
   const [containerWidth, setContainerWidth] = useState(960);
   const [viewportHeight, setViewportHeight] = useState(600);
-  const [scrollTop, setScrollTop] = useState(0);
+  // 仅保存首个可见行索引，滚动时索引不变则不触发重渲染
+  const [scrollRow, setScrollRow] = useState(0);
   const [dragWidths, setDragWidths] = useState(null);
   const [draggingCol, setDraggingCol] = useState(null);
   const [editing, setEditing] = useState(null);
@@ -186,6 +290,7 @@ export function DataGrid({
     dragSelectRef.current = null;
     setOpenCombo(null);
     setDragWidths(null);
+    widthsTokenRef.current += 1;
     setDraggingCol(null);
     anchorRowIdRef.current = null;
     anchorColRef.current = 0;
@@ -196,16 +301,78 @@ export function DataGrid({
     if (scrollRef.current) {
       scrollRef.current.scrollTop = 0;
     }
-    setScrollTop(0);
+    setScrollRow(0);
   }, [tableId]);
 
+  // 行高/行数变化后重新计算首个可见行
   useEffect(() => {
-    const onMouseUp = () => {
+    const el = scrollRef.current;
+    if (el) setScrollRow(Math.floor(el.scrollTop / safeRowHeight));
+  }, [safeRowHeight, rows.length]);
+
+  // 拖拽框选：鼠标释放结束；拖到容器边缘时自动滚动
+  useEffect(() => {
+    let raf = 0;
+    let pointer = null;
+    const stop = () => {
       dragSelectRef.current = null;
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
     };
-    window.addEventListener("mouseup", onMouseUp);
+    const tick = () => {
+      raf = 0;
+      const drag = dragSelectRef.current;
+      const el = scrollRef.current;
+      if (!drag || !el || !pointer) return;
+      const rect = el.getBoundingClientRect();
+      const EDGE = 28;
+      const top = rect.top + HEADER_HEIGHT;
+      let dy = 0;
+      if (pointer.y < top + EDGE) dy = -Math.min(30, Math.ceil((top + EDGE - pointer.y) / 3));
+      else if (pointer.y > rect.bottom - EDGE) dy = Math.min(30, Math.ceil((pointer.y - (rect.bottom - EDGE)) / 3));
+      let dx = 0;
+      if (pointer.x < rect.left + ROW_NUM_WIDTH + EDGE) dx = -Math.min(30, Math.ceil((rect.left + ROW_NUM_WIDTH + EDGE - pointer.x) / 3));
+      else if (pointer.x > rect.right - EDGE) dx = Math.min(30, Math.ceil((pointer.x - (rect.right - EDGE)) / 3));
+      if (dy !== 0) el.scrollTop += dy;
+      if (dx !== 0) el.scrollLeft += dx;
+      const L = latestRef.current;
+      if (L.rows && L.rows.length > 0 && L.colWidths && dragApplyRef.current) {
+        const h = L.safeRowHeight;
+        const rowIdx = Math.max(
+          0,
+          Math.min(L.rows.length - 1, Math.floor((pointer.y - rect.top - HEADER_HEIGHT + el.scrollTop) / h)),
+        );
+        let x = pointer.x - rect.left + el.scrollLeft - ROW_NUM_WIDTH;
+        let colIdx = 0;
+        for (let c = 0; c < L.colWidths.length; c += 1) {
+          if (x < L.colWidths[c] || c === L.colWidths.length - 1) {
+            colIdx = c;
+            break;
+          }
+          x -= L.colWidths[c];
+        }
+        dragApplyRef.current(rowIdx, colIdx);
+      }
+      if (dy !== 0 || dx !== 0) raf = requestAnimationFrame(tick);
+    };
+    const onMove = (e) => {
+      if (!dragSelectRef.current) return;
+      if (!(e.buttons & 1)) {
+        stop();
+        return;
+      }
+      pointer = { x: e.clientX, y: e.clientY };
+      if (!raf) raf = requestAnimationFrame(tick);
+    };
+    window.addEventListener("mouseup", stop);
+    window.addEventListener("mousemove", onMove);
     return () => {
-      window.removeEventListener("mouseup", onMouseUp);
+      window.removeEventListener("mouseup", stop);
+      window.removeEventListener("mousemove", onMove);
+      if (raf) cancelAnimationFrame(raf);
+      if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
       if (resizeCleanupRef.current) {
         resizeCleanupRef.current();
         resizeCleanupRef.current = null;
@@ -295,11 +462,12 @@ export function DataGrid({
   // 固定行高轻量虚拟滚动（考虑 36px sticky 表头高度）
   const totalHeight = rows.length * safeRowHeight;
   const visibleBodyHeight = Math.max(safeRowHeight, viewportHeight - HEADER_HEIGHT);
-  const clampedScrollTop = Math.max(0, Math.min(scrollTop, Math.max(0, totalHeight - visibleBodyHeight)));
-  const startIndex = Math.max(0, Math.floor(clampedScrollTop / safeRowHeight) - OVERSCAN);
+  const maxFirstRow = Math.max(0, Math.floor(Math.max(0, totalHeight - visibleBodyHeight) / safeRowHeight));
+  const firstRow = Math.max(0, Math.min(scrollRow, maxFirstRow));
+  const startIndex = Math.max(0, firstRow - OVERSCAN);
   const endIndex = Math.min(
     rows.length - 1,
-    Math.ceil((clampedScrollTop + visibleBodyHeight) / safeRowHeight) + OVERSCAN,
+    firstRow + Math.ceil(visibleBodyHeight / safeRowHeight) + 1 + OVERSCAN,
   );
 
   const scrollToIndex = useCallback(
@@ -321,7 +489,7 @@ export function DataGrid({
       nextTop = Math.max(0, Math.min(maxScroll, nextTop));
       if (nextTop !== el.scrollTop) {
         el.scrollTop = nextTop;
-        setScrollTop(nextTop);
+        setScrollRow(Math.floor(nextTop / safeRowHeight));
       }
     },
     [rows.length, safeRowHeight],
@@ -365,28 +533,46 @@ export function DataGrid({
     [columns],
   );
 
+  const updateEditComboRect = useCallback(() => {
+    const cur = editingRef.current;
+    if (!cur || !cur.isGroup) {
+      setEditComboRect(null);
+      return;
+    }
+    const input = editorRef.current;
+    if (!input) {
+      setEditComboRect(null);
+      return;
+    }
+    const rect = input.getBoundingClientRect();
+    const width = Math.min(Math.max(rect.width, 160), Math.max(160, window.innerWidth - 12));
+    const spaceBelow = window.innerHeight - rect.bottom - 12;
+    const maxHeight = Math.max(100, Math.min(240, spaceBelow));
+    setEditComboRect({
+      left: Math.max(6, Math.min(rect.left, window.innerWidth - width - 6)),
+      top: rect.bottom + 2,
+      width,
+      maxHeight,
+    });
+  }, []);
+
   useEffect(() => {
     if (editing && editorRef.current) {
       editorRef.current.focus();
       editorRef.current.select();
-      if (editing.isGroup) {
-        const rect = editorRef.current.getBoundingClientRect();
-        const width = Math.min(Math.max(rect.width, 160), Math.max(160, window.innerWidth - 12));
-        const spaceBelow = window.innerHeight - rect.bottom - 12;
-        const maxHeight = Math.max(100, Math.min(240, spaceBelow));
-        setEditComboRect({
-          left: Math.max(6, Math.min(rect.left, window.innerWidth - width - 6)),
-          top: rect.bottom + 2,
-          width,
-          maxHeight,
-        });
-      } else {
-        setEditComboRect(null);
-      }
+      updateEditComboRect();
     } else {
       setEditComboRect(null);
     }
   }, [editing?.rowId, editing?.colIndex, editing?.isGroup]);
+
+  // 窗口尺寸变化时重算编辑下拉位置
+  useEffect(() => {
+    if (!editing?.isGroup) return;
+    const onResize = () => updateEditComboRect();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [editing?.isGroup, updateEditComboRect]);
 
   const editComboOptions = useMemo(() => {
     if (!editing?.isGroup) return [];
@@ -412,18 +598,23 @@ export function DataGrid({
       setEditing(null);
       setEditComboRect(null);
       setEditComboActiveIdx(-1);
-      if (finalValue !== current.initialValue) {
-        await onCommitCellEdit([
-          {
-            row_id: current.rowId,
-            column_id: current.columnId,
-            value: finalValue,
-          },
-        ]);
+      try {
+        if (finalValue !== current.initialValue) {
+          await onCommitCellEdit([
+            {
+              row_id: current.rowId,
+              column_id: current.columnId,
+              value: finalValue,
+            },
+          ]);
+        }
+      } catch (err) {
+        reportError(err, "保存单元格失败");
+      } finally {
+        scrollRef.current?.focus({ preventScroll: true });
       }
-      scrollRef.current?.focus({ preventScroll: true });
     },
-    [editing, onCommitCellEdit],
+    [editing, onCommitCellEdit, reportError],
   );
 
   const cancelEdit = useCallback(() => {
@@ -436,55 +627,82 @@ export function DataGrid({
 
   const copySelection = useCallback(async () => {
     if (selectedRowIds.size === 0 && !focusedCell) return;
-    if (normalizedRange && normalizedRange.mode === "cells") {
-      const lines = [];
-      for (let r = normalizedRange.r1; r <= normalizedRange.r2; r += 1) {
-        const row = rows[r];
-        if (!row) continue;
-        const slice = [];
-        for (let c = normalizedRange.c1; c <= normalizedRange.c2; c += 1) {
-          slice.push(row.values[c] ?? "");
+    try {
+      if (normalizedRange && normalizedRange.mode === "cells") {
+        const lines = [];
+        for (let r = normalizedRange.r1; r <= normalizedRange.r2; r += 1) {
+          const row = rows[r];
+          if (!row) continue;
+          const slice = [];
+          for (let c = normalizedRange.c1; c <= normalizedRange.c2; c += 1) {
+            slice.push(formatClipboardCell(row.values[c]));
+          }
+          lines.push(slice.join("\t"));
         }
-        lines.push(slice.join("\t"));
+        await writeClipboardSafe(lines.join("\r\n"));
+        return;
       }
-      await writeClipboardSafe(lines.join("\r\n"));
-      return;
-    }
-    if (selectedRowIds.size <= 1 && focusedCell) {
-      const idx = rowIndexMap.get(focusedCell.rowId);
-      if (idx !== undefined) {
-        await writeClipboardSafe(rows[idx].values[focusedCell.colIndex] ?? "");
+      if (selectedRowIds.size <= 1 && focusedCell) {
+        const idx = rowIndexMap.get(focusedCell.rowId);
+        if (idx !== undefined) {
+          await writeClipboardSafe(formatClipboardCell(rows[idx].values[focusedCell.colIndex]));
+        }
+      } else {
+        const ordered = rows.filter((r) => selectedRowIds.has(r.rid));
+        const text = ordered
+          .map((r) => r.values.map((v) => formatClipboardCell(v)).join("\t"))
+          .join("\r\n");
+        await writeClipboardSafe(text);
       }
-    } else {
-      const ordered = rows.filter((r) => selectedRowIds.has(r.rid));
-      const text = ordered.map((r) => r.values.join("\t")).join("\r\n");
-      await writeClipboardSafe(text);
+    } catch (err) {
+      reportError(err, "复制失败");
+    } finally {
+      scrollRef.current?.focus({ preventScroll: true });
     }
-  }, [focusedCell, normalizedRange, rowIndexMap, rows, selectedRowIds]);
+  }, [focusedCell, normalizedRange, reportError, rowIndexMap, rows, selectedRowIds]);
+
+  // 每次渲染更新最新状态引用，使 imperative handle 保持稳定
+  latestRef.current = {
+    columns,
+    rows,
+    rowIndexMap,
+    focusedCell,
+    normalizedRange,
+    selectedRowIds,
+    copySelection,
+    scrollToIndex,
+    startEdit,
+    colWidths,
+    safeRowHeight,
+  };
+  editingRef.current = editing;
 
   useImperativeHandle(
     apiRef,
     () => ({
       scrollToRowId: (rid) => {
-        const idx = rowIndexMap.get(rid);
+        const L = latestRef.current;
+        const idx = L.rowIndexMap.get(rid);
         if (idx !== undefined) {
-          scrollToIndex(idx, { align: "center" });
+          L.scrollToIndex(idx, { align: "center" });
         }
       },
       focus: () => {
         scrollRef.current?.focus({ preventScroll: true });
       },
       startEditingFocused: () => {
-        if (!focusedCell) return;
-        const idx = rowIndexMap.get(focusedCell.rowId);
+        const L = latestRef.current;
+        if (!L.focusedCell) return;
+        const idx = L.rowIndexMap.get(L.focusedCell.rowId);
         if (idx === undefined) return;
-        const row = rows[idx];
-        if (row) startEdit(row, focusedCell.colIndex);
+        const row = L.rows[idx];
+        if (row) L.startEdit(row, L.focusedCell.colIndex);
       },
       copySelection: () => {
-        void copySelection();
+        void latestRef.current.copySelection();
       },
       getSelectedUrls: (fallbackRowId, fallbackColIndex) => {
+        const { columns, rows, rowIndexMap, normalizedRange, selectedRowIds } = latestRef.current;
         const urls = [];
         const seen = new Set();
         const pushUrl = (raw) => {
@@ -528,6 +746,7 @@ export function DataGrid({
         return urls;
       },
       focusFilter: (colIndex) => {
+        const { columns, focusedCell } = latestRef.current;
         if (columns.length === 0) return;
         let targetCol = null;
         if (typeof colIndex === "number" && columns[colIndex]) {
@@ -546,7 +765,7 @@ export function DataGrid({
         }
       },
     }),
-    [columns, copySelection, focusedCell, normalizedRange, rowIndexMap, rows, scrollToIndex, selectedRowIds, startEdit],
+    [],
   );
 
   // 点击行号列：整行选择模式
@@ -641,7 +860,7 @@ export function DataGrid({
       }
       anchorRowIdRef.current = rowId;
       anchorColRef.current = colIndex;
-      dragSelectRef.current = { anchorRowId: rowId, anchorCol: colIndex };
+      dragSelectRef.current = { anchorRowId: rowId, anchorCol: colIndex, lastRow: -1, lastCol: -1, lastSet: null, lastSetKey: "" };
       setCellRange({
         anchorRowId: rowId,
         anchorCol: colIndex,
@@ -656,12 +875,14 @@ export function DataGrid({
 
   const handleResizePointerDown = useCallback(
     (colIndex, e) => {
+      if (e.button !== undefined && e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
       if (resizeCleanupRef.current) {
         resizeCleanupRef.current();
         resizeCleanupRef.current = null;
       }
+      widthsTokenRef.current += 1;
       const startX = e.clientX;
       const startWidths = [...colWidths];
       let latestWidths = startWidths;
@@ -706,14 +927,25 @@ export function DataGrid({
         cleanup();
         resizeCleanupRef.current = null;
         setDraggingCol(null);
-        setDragWidths(null);
         const sum = latestWidths.reduce((a, b) => a + b, 0);
-        if (sum > 0) {
+        if (sum > 0 && latestWidths !== startWidths) {
           const payload = columns.map((c, idx) => ({
             column_id: c.id,
             width_ratio: Number((latestWidths[idx] / sum).toFixed(6)),
           }));
-          onSaveColumnWidths(payload);
+          // 保存完成且 columns 更新后才释放 dragWidths，避免闪回旧宽度
+          const token = widthsTokenRef.current;
+          const release = () => {
+            requestAnimationFrame(() => {
+              if (widthsTokenRef.current === token) setDragWidths(null);
+            });
+          };
+          Promise.resolve()
+            .then(() => onSaveColumnWidths(payload))
+            .catch((err) => reportError(err, "保存列宽失败"))
+            .finally(release);
+        } else {
+          setDragWidths(null);
         }
       };
 
@@ -729,12 +961,14 @@ export function DataGrid({
       window.addEventListener("pointerup", onUp);
       window.addEventListener("pointercancel", onCancel);
     },
-    [colWidths, columns, onSaveColumnWidths],
+    [colWidths, columns, onSaveColumnWidths, reportError],
   );
 
   const handleGridKeyDown = useCallback(
     async (e) => {
       if (editing) return;
+      if (isImeComposing(e)) return;
+      if (typeof document !== "undefined" && document.body.classList.contains("modal-open")) return;
       const target = e.target;
       if (
         target &&
@@ -747,7 +981,7 @@ export function DataGrid({
       }
 
       const mod = e.ctrlKey || e.metaKey;
-      const lower = e.key.toLowerCase();
+      const lower = (e.key || "").toLowerCase();
 
       if (mod && !e.shiftKey && lower === "c") {
         if (selectedRowIds.size === 0 && !focusedCell) return;
@@ -766,25 +1000,58 @@ export function DataGrid({
           : focusedCell.colIndex;
         if (startRow === undefined) return;
         e.preventDefault();
-        const raw = await readClipboardSafe();
-        const matrix = parseClipboardMatrix(raw);
-        const patches = [];
-        for (let rOff = 0; rOff < matrix.length; rOff += 1) {
-          const row = rows[startRow + rOff];
-          if (!row) break;
-          const cells = matrix[rOff];
-          for (let cOff = 0; cOff < cells.length; cOff += 1) {
-            const colIdx = startCol + cOff;
-            const col = columns[colIdx];
-            if (!col) break;
-            const nextVal = cells[cOff];
-            if ((row.values[colIdx] ?? "") !== nextVal) {
-              patches.push({ row_id: row.rid, column_id: col.id, value: nextVal });
+        try {
+          const raw = await readClipboardSafe();
+          if (raw === null) {
+            reportError("无法读取剪贴板", "粘贴失败");
+            return;
+          }
+          if (raw.length === 0) {
+            return;
+          }
+          const matrix = parseClipboardMatrix(raw);
+          const patches = [];
+          const isSingle = matrix.length === 1 && matrix[0].length === 1;
+          const selMulti =
+            normalizedRange &&
+            (normalizedRange.r1 !== normalizedRange.r2 || normalizedRange.c1 !== normalizedRange.c2);
+          if (isSingle && selMulti) {
+            // 单值粘贴到多单元格选区：填充整个选区
+            const nextVal = matrix[0][0];
+            for (let r = normalizedRange.r1; r <= normalizedRange.r2; r += 1) {
+              const row = rows[r];
+              if (!row) continue;
+              for (let c = normalizedRange.c1; c <= normalizedRange.c2; c += 1) {
+                const col = columns[c];
+                if (!col) continue;
+                if ((row.values[c] ?? "") !== nextVal) {
+                  patches.push({ row_id: row.rid, column_id: col.id, value: nextVal });
+                }
+              }
+            }
+          } else {
+            for (let rOff = 0; rOff < matrix.length; rOff += 1) {
+              const row = rows[startRow + rOff];
+              if (!row) break;
+              const cells = matrix[rOff];
+              for (let cOff = 0; cOff < cells.length; cOff += 1) {
+                const colIdx = startCol + cOff;
+                const col = columns[colIdx];
+                if (!col) break;
+                const nextVal = cells[cOff];
+                if ((row.values[colIdx] ?? "") !== nextVal) {
+                  patches.push({ row_id: row.rid, column_id: col.id, value: nextVal });
+                }
+              }
             }
           }
-        }
-        if (patches.length > 0) {
-          await onCommitCellEdit(patches);
+          if (patches.length > 0) {
+            await onCommitCellEdit(patches);
+          }
+        } catch (err) {
+          reportError(err, "粘贴失败");
+        } finally {
+          scrollRef.current?.focus({ preventScroll: true });
         }
         return;
       }
@@ -892,6 +1159,7 @@ export function DataGrid({
       onDeleteSelected,
       onEditRow,
       onSelectionChange,
+      reportError,
       rowIndexMap,
       rows,
       scrollToIndex,
@@ -900,10 +1168,62 @@ export function DataGrid({
     ],
   );
 
-  const handleScroll = useCallback((e) => {
-    setScrollTop(e.currentTarget.scrollTop);
-    setOpenCombo((prev) => (prev ? null : prev));
-  }, []);
+  // 滚动以 rAF 节流，仅首行索引变化时触发渲染；编辑行滚出窗口时自动提交，避免编辑状态残留
+  const handleScroll = useCallback(() => {
+    setOpenCombo(null);
+    if (scrollRafRef.current) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = 0;
+      const el = scrollRef.current;
+      if (!el) return;
+      const nextFirst = Math.floor(el.scrollTop / safeRowHeight);
+      setScrollRow((prev) => (prev === nextFirst ? prev : nextFirst));
+      const curEdit = editingRef.current;
+      if (curEdit) {
+        const editIdx = latestRef.current.rowIndexMap?.get(curEdit.rowId);
+        const bodyH = Math.max(safeRowHeight, el.clientHeight - HEADER_HEIGHT);
+        const nextStart = Math.max(0, nextFirst - OVERSCAN);
+        const nextEnd = nextFirst + Math.ceil(bodyH / safeRowHeight) + 1 + OVERSCAN;
+        if (editIdx === undefined || editIdx < nextStart || editIdx > nextEnd) {
+          void commitEdit();
+        } else if (curEdit.isGroup) {
+          updateEditComboRect();
+        }
+      }
+    });
+  }, [commitEdit, safeRowHeight, updateEditComboRect]);
+
+  dragApplyRef.current = (rowIdx, colIdx) => {
+    const drag = dragSelectRef.current;
+    if (!drag) return;
+    if (drag.lastRow === rowIdx && drag.lastCol === colIdx) return;
+    drag.lastRow = rowIdx;
+    drag.lastCol = colIdx;
+    const row = rows[rowIdx];
+    if (!row) return;
+    const aIdx = rowIndexMap.get(drag.anchorRowId);
+    if (aIdx === undefined) return;
+    const start = Math.min(aIdx, rowIdx);
+    const end = Math.max(aIdx, rowIdx);
+    const setKey = `${start}:${end}`;
+    let nextSel = drag.lastSet;
+    if (drag.lastSetKey !== setKey || !nextSel) {
+      nextSel = new Set();
+      for (let i = start; i <= end; i += 1) {
+        nextSel.add(rows[i].rid);
+      }
+      drag.lastSetKey = setKey;
+      drag.lastSet = nextSel;
+    }
+    setCellRange({
+      anchorRowId: drag.anchorRowId,
+      anchorCol: drag.anchorCol,
+      focusRowId: row.rid,
+      focusCol: colIdx,
+      mode: "cells",
+    });
+    onSelectionChange({ rowId: row.rid, colIndex: colIdx }, nextSel);
+  };
 
   const openComboFor = (colId, anchorEl, showAll) => {
     const rect = anchorEl.getBoundingClientRect();
@@ -980,7 +1300,7 @@ export function DataGrid({
           const cellGroupTags = [];
           if (col.is_group && val) {
             const seen = new Set();
-            for (const part of splitGroupValues(val, groupSeparator)) {
+            for (const part of splitGroupValuesCached(val, groupSeparator)) {
               const names = groupTagNamesMap.get(`${col.id}\u0000${part}`);
               if (!names) continue;
               for (const name of names) {
@@ -1056,23 +1376,7 @@ export function DataGrid({
               }}
               onMouseEnter=${(e) => {
                 if (!dragSelectRef.current || !(e.buttons & 1)) return;
-                const { anchorRowId, anchorCol } = dragSelectRef.current;
-                const aIdx = rowIndexMap.get(anchorRowId);
-                if (aIdx === undefined) return;
-                const start = Math.min(aIdx, rowIdx);
-                const end = Math.max(aIdx, rowIdx);
-                const nextSel = new Set();
-                for (let i = start; i <= end; i += 1) {
-                  nextSel.add(rows[i].rid);
-                }
-                setCellRange({
-                  anchorRowId,
-                  anchorCol,
-                  focusRowId: row.rid,
-                  focusCol: colIndex,
-                  mode: "cells",
-                });
-                onSelectionChange({ rowId: row.rid, colIndex }, nextSel);
+                dragApplyRef.current?.(rowIdx, colIndex);
               }}
               onDblClick=${(e) => {
                 if (isEditing) return;
