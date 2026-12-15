@@ -166,7 +166,7 @@ struct SessionPayload {
     config: AppConfig,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn show_main_window(app: AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -174,7 +174,7 @@ fn show_main_window(app: AppHandle) {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, String> {
     let tables = state.with_db_mut(|db| {
         let _ = db.rollback_settings_tx();
@@ -193,12 +193,12 @@ fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, String>
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_tables(state: State<'_, AppState>) -> Result<Vec<TableMeta>, String> {
     state.with_db(|db| schema::load_tables(db.conn()))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn load_table_view(
     state: State<'_, AppState>,
     table_id: i64,
@@ -212,7 +212,7 @@ fn load_table_view(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn insert_row(state: State<'_, AppState>, table_id: i64, values: Vec<String>) -> Result<i64, String> {
     state.with_db(|db| {
         let table = schema::load_table(db.conn(), table_id)?;
@@ -220,7 +220,7 @@ fn insert_row(state: State<'_, AppState>, table_id: i64, values: Vec<String>) ->
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn update_cells_batch(
     state: State<'_, AppState>,
     table_id: i64,
@@ -233,7 +233,7 @@ fn update_cells_batch(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn undo_cells_batch(
     state: State<'_, AppState>,
     table_id: i64,
@@ -247,7 +247,7 @@ fn undo_cells_batch(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_rows(
     state: State<'_, AppState>,
     table_id: i64,
@@ -260,7 +260,7 @@ fn delete_rows(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn restore_deleted_rows(
     state: State<'_, AppState>,
     table_id: i64,
@@ -272,7 +272,7 @@ fn restore_deleted_rows(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn restore_group_tags(
     state: State<'_, AppState>,
     table_id: i64,
@@ -281,7 +281,7 @@ fn restore_group_tags(
     state.with_db(|db| rows::restore_group_tags(db, table_id, &group_tags))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn quick_query(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -305,7 +305,7 @@ fn quick_query(
     Ok(result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_column_widths(
     state: State<'_, AppState>,
     table_id: i64,
@@ -319,7 +319,7 @@ fn save_column_widths(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_url(app: AppHandle, url: String) -> Result<(), String> {
     if url.trim().is_empty() {
         return Ok(());
@@ -332,7 +332,7 @@ fn open_url(app: AppHandle, url: String) -> Result<(), String> {
 
 // ---- 标签命令 ----
 
-#[tauri::command]
+#[tauri::command(async)]
 fn add_row_tag(
     state: State<'_, AppState>,
     table_id: i64,
@@ -342,7 +342,7 @@ fn add_row_tag(
     state.with_db(|db| schema::add_row_tag(db, table_id, row_id, &tag_name))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn remove_row_tag(
     state: State<'_, AppState>,
     table_id: i64,
@@ -352,7 +352,7 @@ fn remove_row_tag(
     state.with_db(|db| schema::remove_row_tag(db, table_id, row_id, tag_id))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn add_group_tag(
     state: State<'_, AppState>,
     table_id: i64,
@@ -363,7 +363,7 @@ fn add_group_tag(
     state.with_db(|db| schema::add_group_tag(db, table_id, column_id, &group_value, &tag_name))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn remove_group_tag(
     state: State<'_, AppState>,
     table_id: i64,
@@ -374,7 +374,7 @@ fn remove_group_tag(
     state.with_db(|db| schema::remove_group_tag(db, table_id, column_id, &group_value, tag_id))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn rename_tag(
     state: State<'_, AppState>,
     table_id: i64,
@@ -384,17 +384,17 @@ fn rename_tag(
     state.with_db(|db| schema::rename_tag(db, table_id, tag_id, &new_name))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn clear_tag_usages(state: State<'_, AppState>, table_id: i64, tag_id: i64) -> Result<(), String> {
     state.with_db(|db| schema::clear_tag_usages(db, table_id, tag_id))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_tag(state: State<'_, AppState>, table_id: i64, tag_id: i64) -> Result<(), String> {
     state.with_db(|db| schema::delete_tag(db, table_id, tag_id))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn count_tag_affected_rows(
     state: State<'_, AppState>,
     table_id: i64,
@@ -409,7 +409,7 @@ fn count_tag_affected_rows(
 
 // ---- 设置会话事务与 Schema 命令 ----
 
-#[tauri::command]
+#[tauri::command(async)]
 fn begin_settings_session(state: State<'_, AppState>) -> Result<SessionPayload, String> {
     let tables = state.with_db_mut(|db| {
         let _ = db.rollback_settings_tx();
@@ -424,23 +424,33 @@ fn begin_settings_session(state: State<'_, AppState>) -> Result<SessionPayload, 
     Ok(SessionPayload { tables, config })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn commit_settings_session(
     state: State<'_, AppState>,
     grid: GridConfig,
 ) -> Result<SessionPayload, String> {
-    let tables = state.with_db_mut(|db| {
-        schema::validate_quick_query_pairs(db.conn())?;
-        db.commit_settings_tx()?;
-        schema::load_tables(db.conn())
-    })?;
+    // 先校验，再写 config.json，最后提交数据库事务：任一步失败时设置会话仍保持打开，可重试。
+    state.with_db(|db| schema::validate_quick_query_pairs(db.conn()))?;
 
     let mut cfg_guard = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
-    let mut next_cfg = cfg_guard.clone();
+    let prev_cfg = cfg_guard.clone();
+    let mut next_cfg = prev_cfg.clone();
     next_cfg.grid = grid;
+    next_cfg.sanitize();
     next_cfg
         .save(&state.paths.settings_file)
-        .map_err(|e| format!("表结构已保存，但写入 config.json 失败：{e}"))?;
+        .map_err(|e| format!("写入 config.json 失败，设置尚未保存：{e}"))?;
+
+    let tables = match state.with_db_mut(|db| {
+        db.commit_settings_tx()?;
+        schema::load_tables(db.conn())
+    }) {
+        Ok(t) => t,
+        Err(err) => {
+            let _ = prev_cfg.save(&state.paths.settings_file);
+            return Err(err);
+        }
+    };
     *cfg_guard = next_cfg.clone();
 
     Ok(SessionPayload {
@@ -449,7 +459,7 @@ fn commit_settings_session(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn rollback_settings_session(state: State<'_, AppState>) -> Result<SessionPayload, String> {
     let tables = state.with_db_mut(|db| {
         db.rollback_settings_tx()?;
@@ -463,32 +473,32 @@ fn rollback_settings_session(state: State<'_, AppState>) -> Result<SessionPayloa
     Ok(SessionPayload { tables, config })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_table(state: State<'_, AppState>, name: String) -> Result<TableMeta, String> {
     state.with_db(|db| schema::create_table(db, &name))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn rename_table(state: State<'_, AppState>, table_id: i64, new_name: String) -> Result<(), String> {
     state.with_db(|db| schema::rename_table(db, table_id, &new_name))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn reorder_tables(state: State<'_, AppState>, ordered_ids: Vec<i64>) -> Result<(), String> {
     state.with_db(|db| schema::reorder_tables(db, &ordered_ids))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn drop_table(state: State<'_, AppState>, table_id: i64) -> Result<(), String> {
     state.with_db(|db| schema::drop_table(db, table_id))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn count_table_rows(state: State<'_, AppState>, table_id: i64) -> Result<i64, String> {
     state.with_db(|db| schema::count_rows(db.conn(), table_id))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn add_column(
     state: State<'_, AppState>,
     table_id: i64,
@@ -497,12 +507,12 @@ fn add_column(
     state.with_db(|db| schema::add_column(db, table_id, &input))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn drop_column(state: State<'_, AppState>, table_id: i64, column_id: i64) -> Result<(), String> {
     state.with_db(|db| schema::drop_column(db, table_id, column_id))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn count_column_non_empty(
     state: State<'_, AppState>,
     table_id: i64,
@@ -511,7 +521,7 @@ fn count_column_non_empty(
     state.with_db(|db| schema::count_non_empty_cells(db.conn(), table_id, column_id))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn update_columns(
     state: State<'_, AppState>,
     table_id: i64,
@@ -520,7 +530,7 @@ fn update_columns(
     state.with_db(|db| schema::update_columns(db, table_id, &updates))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_theme(state: State<'_, AppState>, theme: String) -> Result<AppConfig, String> {
     let mut cfg = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
     let mut next = cfg.clone();
@@ -532,7 +542,7 @@ fn save_theme(state: State<'_, AppState>, theme: String) -> Result<AppConfig, St
     Ok(next)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_window_size(state: State<'_, AppState>, width: f64, height: f64) -> Result<(), String> {
     let mut cfg = state.config.lock().map_err(|_| "配置锁异常".to_string())?;
     let mut next = cfg.clone();
@@ -545,7 +555,7 @@ fn save_window_size(state: State<'_, AppState>, width: f64, height: f64) -> Resu
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_backup_webdav_config(
     state: State<'_, AppState>,
     webdav: WebDavConfig,
@@ -564,12 +574,12 @@ fn save_backup_webdav_config(
 
 // ---- CSV 命令 ----
 
-#[tauri::command]
+#[tauri::command(async)]
 fn import_csv(state: State<'_, AppState>, path: String) -> Result<TableMeta, String> {
     state.with_db(|db| import_csv_as_table(db, &PathBuf::from(path)))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn export_all_csv(state: State<'_, AppState>, target_dir: String) -> Result<Vec<String>, String> {
     let sep = state.effective_sep();
     state.with_db(|db| {
@@ -584,12 +594,12 @@ fn export_all_csv(state: State<'_, AppState>, target_dir: String) -> Result<Vec<
 
 // ---- 本地备份与恢复 ----
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_local_backups(state: State<'_, AppState>) -> Result<Vec<LocalBackupInfo>, String> {
     list_local_backups(&state.paths).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn trigger_local_backup(state: State<'_, AppState>) -> Result<LocalBackupInfo, String> {
     let info = state.with_db(|db| create_local_backup(db, &state.paths, "manual"))?;
     let keep = state.config.lock().map(|c| c.backup.keep_count).unwrap_or(0);
@@ -597,12 +607,12 @@ fn trigger_local_backup(state: State<'_, AppState>) -> Result<LocalBackupInfo, S
     Ok(info)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn remove_local_backup(state: State<'_, AppState>, file_name: String) -> Result<(), String> {
     delete_local_backup(&state.paths, &file_name).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_backup_dir(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     state.paths.ensure_created().map_err(|e| e.to_string())?;
     app.opener()
@@ -610,7 +620,7 @@ fn open_backup_dir(app: AppHandle, state: State<'_, AppState>) -> Result<(), Str
         .map_err(|e| format!("打开备份目录失败：{e}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn restore_local_backup(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -623,7 +633,7 @@ fn restore_local_backup(
 
 // ---- WebDAV 命令 ----
 
-#[tauri::command]
+#[tauri::command(async)]
 fn cancel_webdav(state: State<'_, AppState>) {
     if let Ok(mut slot) = state.webdav_cancel.lock() {
         if let Some(token) = slot.take() {
@@ -708,6 +718,9 @@ async fn webdav_restore(
     webdav: WebDavConfig,
     remote_name: String,
 ) -> Result<(), String> {
+    if !remote_name.to_lowercase().ends_with(".sqlite") {
+        return Err("只能恢复 .sqlite 备份文件。".to_string());
+    }
     let client = state.webdav_client(&webdav)?;
     let downloaded = stage_download_path(&state.paths).map_err(|e| e.to_string())?;
 
