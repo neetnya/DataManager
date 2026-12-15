@@ -138,6 +138,10 @@ export default function App() {
   const viewRowsRef = useRef(view.rows);
   viewRowsRef.current = view.rows;
 
+  const showToast = useCallback((msg) => {
+    toastApiRef.current?.show(msg);
+  }, []);
+
   const flushPendingWidths = useCallback(async () => {
     if (widthTimerRef.current !== null) {
       window.clearTimeout(widthTimerRef.current);
@@ -163,10 +167,6 @@ export default function App() {
       if (filterTimerRef.current !== null) window.clearTimeout(filterTimerRef.current);
       void flushPendingWidthsRef.current();
     };
-  }, []);
-
-  const showToast = useCallback((msg) => {
-    toastApiRef.current?.show(msg);
   }, []);
 
   // 弹窗队列：同一时间只显示一个，alert 不会取消正在等待的 confirm（排队依次显示）
