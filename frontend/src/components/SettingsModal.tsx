@@ -1,4 +1,6 @@
-import { Fragment, html, useCallback, useEffect, useMemo, useRef, useState } from "../lib/html.js";
+import { Fragment } from "preact";
+import type { AppConfig, ColumnMeta, ColumnUpdateInput, GridConfig, TableMeta } from "../lib/types";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   ArrowDown,
   ArrowUp,
@@ -10,21 +12,21 @@ import {
   Table2,
   Trash2,
   X,
-} from "../lib/icons.js";
-import { DEFAULT_GRID_CONFIG, api, columnDisplayName, errorMessage } from "../lib/api.js";
-import { BackupPanel } from "./BackupPanel.js";
-import { ConfirmDialog, InputDialog } from "./Dialogs.js";
-import { useModalStack } from "../lib/modalStack.js";
+} from "lucide-preact";
+import { DEFAULT_GRID_CONFIG, api, columnDisplayName, errorMessage } from "../lib/api";
+import { BackupPanel } from "./BackupPanel";
+import { ConfirmDialog, InputDialog, type DialogAction } from "./Dialogs";
+import { useModalStack } from "../lib/modalStack";
 
-function clampFontSize(v) {
+function clampFontSize(v: number): number {
   return Number.isFinite(v) ? Math.min(36, Math.max(9, v)) : DEFAULT_GRID_CONFIG.font_size;
 }
 
-function clampRowHeight(v) {
+function clampRowHeight(v: number): number {
   return Number.isFinite(v) ? Math.min(96, Math.max(20, v)) : DEFAULT_GRID_CONFIG.row_height;
 }
 
-function toColumnUpdate(col, ordinal) {
+function toColumnUpdate(col: ColumnMeta, ordinal: number): ColumnUpdateInput {
   return {
     id: col.id,
     ordinal,
@@ -39,7 +41,7 @@ function toColumnUpdate(col, ordinal) {
   };
 }
 
-function sameGrid(a, b) {
+function sameGrid(a: GridConfig, b: GridConfig): boolean {
   return (
     a.font_family === b.font_family &&
     a.font_size === b.font_size &&
@@ -52,46 +54,70 @@ function sameGrid(a, b) {
   );
 }
 
+export interface SettingsModalProps {
+  initialTableId: number | null;
+  onPreviewGrid: (grid: GridConfig) => void;
+  onConfigMetaUpdated: (config: AppConfig) => void;
+  onCommitted: (payload: { tables: TableMeta[]; config: AppConfig }, selectedTableId: number | null) => void;
+  onClosedWithoutSave: (payload: { tables: TableMeta[]; config: Partial<AppConfig> & { grid: GridConfig } } | null) => void;
+}
+
+interface PendingDialog {
+  id: number;
+  title: string;
+  message: string;
+  actions: DialogAction[];
+  resolve: (actionId: string) => void;
+}
+
+interface PendingInputDialog {
+  title: string;
+  label?: string;
+  initialValue: string;
+  placeholder: string;
+  onConfirm: (val: string) => Promise<string | null | void> | string | null | void;
+}
+
 export function SettingsModal({
   initialTableId,
   onPreviewGrid,
   onConfigMetaUpdated,
   onCommitted,
   onClosedWithoutSave,
-}) {
+}: SettingsModalProps) {
   const [tab, setTab] = useState("schema");
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
-  const themeSelectRef = useRef(null);
+  const themeSelectRef = useRef<HTMLDivElement>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [backupBusy, setBackupBusy] = useState(false);
-  const [tables, setTables] = useState([]);
-  const [selectedTableId, setSelectedTableId] = useState(initialTableId);
-  const [importedTableId, setImportedTableId] = useState(null);
-  const [config, setConfig] = useState(null);
+  const [tables, setTables] = useState<TableMeta[]>([]);
+  const [selectedTableId, setSelectedTableId] = useState<number | null>(initialTableId);
+  const [importedTableId, setImportedTableId] = useState<number | null>(null);
+  const [config, setConfig] = useState<AppConfig | null>(null);
   const [initialGrid, setInitialGrid] = useState(DEFAULT_GRID_CONFIG);
   const [gridDraft, setGridDraft] = useState(DEFAULT_GRID_CONFIG);
   const [fontSizeInput, setFontSizeInput] = useState(String(DEFAULT_GRID_CONFIG.font_size));
   const [rowHeightInput, setRowHeightInput] = useState(String(DEFAULT_GRID_CONFIG.row_height));
-  const [prioDrafts, setPrioDrafts] = useState({});
+  const [prioDrafts, setPrioDrafts] = useState<Record<number, string>>({});
   const [schemaDirty, setSchemaDirty] = useState(false);
-  const [confirmState, setConfirmState] = useState(null);
-  const [inputState, setInputState] = useState(null);
+  const [confirmState, setConfirmState] = useState<PendingDialog | null>(null);
+  const [inputState, setInputState] = useState<PendingInputDialog | null>(null);
 
   const startedRef = useRef(false);
   const closingRef = useRef(false);
-  const previewTimerRef = useRef(null);
-  const confirmQueueRef = useRef([]);
-  const confirmActiveRef = useRef(null);
+  const previewTimerRef = useRef<number | null>(null);
+  const confirmQueueRef = useRef<PendingDialog[]>([]);
+  const confirmActiveRef = useRef<PendingDialog | null>(null);
   const confirmIdRef = useRef(0);
 
   useEffect(() => {
     if (!themeMenuOpen) return;
-    const onDown = (e) => {
-      if (themeSelectRef.current?.contains(e.target)) return;
+    const onDown = (e: MouseEvent) => {
+      if (themeSelectRef.current?.contains(e.target as Node)) return;
       setThemeMenuOpen(false);
     };
-    const onKey = (e) => {
+    const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -119,8 +145,8 @@ export function SettingsModal({
   const colPersistQueueRef = useRef(Promise.resolve());
 
   const promptActions = useCallback(
-    (title, message, actions) =>
-      new Promise((resolve) => {
+    (title: string, message: string, actions: DialogAction[]) =>
+      new Promise<string>((resolve) => {
         const item = { id: ++confirmIdRef.current, title, message, actions, resolve };
         if (confirmActiveRef.current) {
           confirmQueueRef.current.push(item);
@@ -132,7 +158,7 @@ export function SettingsModal({
     [],
   );
 
-  const closeConfirm = useCallback((actionId) => {
+  const closeConfirm = useCallback((actionId: string) => {
     const cur = confirmActiveRef.current;
     if (!cur) return;
     const next = confirmQueueRef.current.shift() ?? null;
@@ -142,14 +168,14 @@ export function SettingsModal({
   }, []);
 
   const showAlert = useCallback(
-    (title, message) => {
-      void promptActions(title, message, [{ id: "ok", label: "确定", variant: "primary" }]);
+    async (title: string, message: string): Promise<void> => {
+      await promptActions(title, message, [{ id: "ok", label: "确定", variant: "primary" }]);
     },
     [promptActions],
   );
 
   const showConfirm = useCallback(
-    async (title, message, confirmLabel = "确定", danger = false) => {
+    async (title: string, message: string, confirmLabel = "确定", danger = false): Promise<boolean> => {
       const id = await promptActions(title, message, [
         { id: "cancel", label: "取消" },
         { id: "ok", label: confirmLabel, variant: danger ? "danger" : "primary" },
@@ -198,7 +224,7 @@ export function SettingsModal({
       });
   }, [onClosedWithoutSave, promptActions]);
 
-  const reloadTables = useCallback(async (preferId) => {
+  const reloadTables = useCallback(async (preferId?: number | null) => {
     const next = await api.listTables();
     tablesRef.current = next;
     setTables(next);
@@ -215,7 +241,7 @@ export function SettingsModal({
   const isDirty = schemaDirty || gridDirty;
 
   const schedulePreviewGrid = useCallback(
-    (next) => {
+    (next: GridConfig) => {
       if (previewTimerRef.current !== null) window.clearTimeout(previewTimerRef.current);
       previewTimerRef.current = window.setTimeout(() => {
         previewTimerRef.current = null;
@@ -229,7 +255,7 @@ export function SettingsModal({
     [onPreviewGrid],
   );
 
-  const updateGridDraft = (patch, immediate = false) => {
+  const updateGridDraft = (patch: Partial<GridConfig>, immediate = false) => {
     const next = { ...gridDraftRef.current, ...patch };
     gridDraftRef.current = next;
     setGridDraft(next);
@@ -331,7 +357,7 @@ export function SettingsModal({
       title: "新建表",
       initialValue: "",
       placeholder: "输入表名",
-      onConfirm: async (val) => {
+      onConfirm: async (val: string) => {
         try {
           const created = await api.createTable(val);
           setSchemaDirty(true);
@@ -345,12 +371,12 @@ export function SettingsModal({
     });
   };
 
-  const handleRenameTable = (table) => {
+  const handleRenameTable = (table: TableMeta) => {
     setInputState({
       title: "重命名表",
       initialValue: table.name,
       placeholder: "输入新表名",
-      onConfirm: async (val) => {
+      onConfirm: async (val: string) => {
         try {
           await api.renameTable(table.id, val);
           setSchemaDirty(true);
@@ -364,7 +390,7 @@ export function SettingsModal({
     });
   };
 
-  const handleMoveTable = async (index, delta) => {
+  const handleMoveTable = async (index: number, delta: number) => {
     const current = tablesRef.current;
     const target = index + delta;
     if (target < 0 || target >= current.length) return;
@@ -382,7 +408,7 @@ export function SettingsModal({
     }
   };
 
-  const handleDropTable = async (table) => {
+  const handleDropTable = async (table: TableMeta) => {
     try {
       const count = await api.countTableRows(table.id);
       const ok = await showConfirm(
@@ -420,7 +446,7 @@ export function SettingsModal({
     }
   };
 
-  const persistColumns = (tableId, nextCols) => {
+  const persistColumns = (tableId: number, nextCols: ColumnMeta[]) => {
     const updates = nextCols.map((c, idx) => toColumnUpdate(c, idx));
     const reindexed = nextCols.map((c, idx) => ({ ...c, ordinal: idx }));
     const nextTables = tablesRef.current.map((t) =>
@@ -446,7 +472,7 @@ export function SettingsModal({
       .catch(() => undefined);
   };
 
-  const handleToggleColumnFlag = (colIndex, flag, checked) => {
+  const handleToggleColumnFlag = (colIndex: number, flag: "is_unique" | "is_group" | "is_sort" | "is_url" | "is_quick" | "is_queried" | "sort_desc", checked: boolean) => {
     const current = tablesRef.current.find((t) => t.id === selectedTableId);
     if (!current) return;
     const nextCols = current.columns.map((c, idx) => {
@@ -461,7 +487,7 @@ export function SettingsModal({
     persistColumns(current.id, nextCols);
   };
 
-  const commitSortPrio = (colId, colIndex, raw) => {
+  const commitSortPrio = (colId: number, colIndex: number, raw: string | number | undefined) => {
     setPrioDrafts((prev) => {
       if (!(colId in prev)) return prev;
       const next = { ...prev };
@@ -480,7 +506,7 @@ export function SettingsModal({
     persistColumns(current.id, nextCols);
   };
 
-  const handleMoveColumn = (colIndex, delta) => {
+  const handleMoveColumn = (colIndex: number, delta: number) => {
     const current = tablesRef.current.find((t) => t.id === selectedTableId);
     if (!current) return;
     const target = colIndex + delta;
@@ -491,7 +517,7 @@ export function SettingsModal({
     persistColumns(current.id, nextCols);
   };
 
-  const handleDropColumn = async (col) => {
+  const handleDropColumn = async (col: ColumnMeta) => {
     if (!activeTable) return;
     try {
       await colPersistQueueRef.current;
@@ -511,11 +537,11 @@ export function SettingsModal({
     }
   };
 
-  return html`
-    <div class="modal-backdrop" onMouseDown=${() => void requestClose()}>
+  return (
+    <div class="modal-backdrop" onMouseDown={() => void requestClose()}>
       <div
         class="modal modal-settings"
-        onMouseDown=${(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
       >
@@ -524,10 +550,10 @@ export function SettingsModal({
           <button
             type="button"
             class="btn btn-ghost btn-icon"
-            onClick=${() => void requestClose()}
+            onClick={() => void requestClose()}
             aria-label="关闭"
           >
-            <${X} size=${15} />
+            <X size={15} />
           </button>
         </div>
 
@@ -535,103 +561,103 @@ export function SettingsModal({
           <nav class="settings-nav">
             <button
               type="button"
-              class=${`settings-nav-item ${tab === "schema" ? "active" : ""}`}
-              onClick=${() => setTab("schema")}
+              class={`settings-nav-item ${tab === "schema" ? "active" : ""}`}
+              onClick={() => setTab("schema")}
             >
-              <${Table2} size=${14} />
+              <Table2 size={14} />
               列配置
             </button>
             <button
               type="button"
-              class=${`settings-nav-item ${tab === "backup" ? "active" : ""}`}
-              onClick=${() => setTab("backup")}
+              class={`settings-nav-item ${tab === "backup" ? "active" : ""}`}
+              onClick={() => setTab("backup")}
             >
-              <${Database} size=${14} />
+              <Database size={14} />
               数据与备份
             </button>
             <button
               type="button"
-              class=${`settings-nav-item ${tab === "appearance" ? "active" : ""}`}
-              onClick=${() => setTab("appearance")}
+              class={`settings-nav-item ${tab === "appearance" ? "active" : ""}`}
+              onClick={() => setTab("appearance")}
             >
-              <${Palette} size=${14} />
+              <Palette size={14} />
               外观
             </button>
           </nav>
 
           <div class="settings-content">
-            ${loading || !config
-              ? html`<div class="workspace-empty">加载中...</div>`
-              : html`
-                  <${Fragment}>
+            {loading || !config
+              ? (<div class="workspace-empty">加载中...</div>)
+              : (
+                  <Fragment>
                     <div
                       class="schema-split"
-                      style=${{ display: tab === "schema" ? undefined : "none" }}
+                      style={{ display: tab === "schema" ? undefined : "none" }}
                     >
                       <div class="schema-pane">
                         <div class="schema-pane-bar">
                           <span class="schema-pane-title">表</span>
-                          <button type="button" class="btn btn-sm" onClick=${handleCreateTable}>
-                            <${Plus} size=${12} />
+                          <button type="button" class="btn btn-sm" onClick={handleCreateTable}>
+                            <Plus size={12} />
                             新建
                           </button>
                         </div>
                         <div class="schema-pane-body">
-                          ${tables.length === 0
-                            ? html`<div class="sidebar-empty">暂无表</div>`
+                          {tables.length === 0
+                            ? (<div class="sidebar-empty">暂无表</div>)
                             : tables.map(
-                                (t, idx) => html`
+                                (t, idx) => (
                                   <div
-                                    key=${t.id}
-                                    class=${`schema-table-item ${
+                                    key={t.id}
+                                    class={`schema-table-item ${
                                       t.id === selectedTableId ? "active" : ""
                                     }`}
-                                    onClick=${() => setSelectedTableId(t.id)}
+                                    onClick={() => setSelectedTableId(t.id)}
                                   >
-                                    <span class="schema-table-name" title=${t.name}>
-                                      ${t.name}
+                                    <span class="schema-table-name" title={t.name}>
+                                      {t.name}
                                     </span>
                                     <div
                                       class="schema-table-actions"
-                                      onClick=${(e) => e.stopPropagation()}
+                                      onClick={(e) => e.stopPropagation()}
                                     >
                                       <button
                                         type="button"
                                         class="btn btn-ghost btn-sm btn-icon"
                                         title="重命名"
-                                        onClick=${() => handleRenameTable(t)}
+                                        onClick={() => handleRenameTable(t)}
                                       >
-                                        <${Pencil} size=${11} />
+                                        <Pencil size={11} />
                                       </button>
                                       <button
                                         type="button"
                                         class="btn btn-ghost btn-sm btn-icon"
                                         title="上移"
-                                        disabled=${idx === 0}
-                                        onClick=${() => void handleMoveTable(idx, -1)}
+                                        disabled={idx === 0}
+                                        onClick={() => void handleMoveTable(idx, -1)}
                                       >
-                                        <${ArrowUp} size=${11} />
+                                        <ArrowUp size={11} />
                                       </button>
                                       <button
                                         type="button"
                                         class="btn btn-ghost btn-sm btn-icon"
                                         title="下移"
-                                        disabled=${idx === tables.length - 1}
-                                        onClick=${() => void handleMoveTable(idx, 1)}
+                                        disabled={idx === tables.length - 1}
+                                        onClick={() => void handleMoveTable(idx, 1)}
                                       >
-                                        <${ArrowDown} size=${11} />
+                                        <ArrowDown size={11} />
                                       </button>
                                       <button
                                         type="button"
                                         class="btn btn-danger-ghost btn-sm btn-icon"
                                         title="删除"
-                                        onClick=${() => void handleDropTable(t)}
+                                        onClick={() => void handleDropTable(t)}
                                       >
-                                        <${Trash2} size=${11} />
+                                        <Trash2 size={11} />
                                       </button>
                                     </div>
                                   </div>
-                                `,
+                                ),
                               )}
                         </div>
                       </div>
@@ -639,24 +665,24 @@ export function SettingsModal({
                       <div class="schema-pane">
                         <div class="schema-pane-bar">
                           <span class="schema-pane-title">
-                            ${activeTable ? activeTable.name : "列"}
+                            {activeTable ? activeTable.name : "列"}
                           </span>
                           <button
                             type="button"
                             class="btn btn-sm"
-                            disabled=${!activeTable}
-                            onClick=${() => void handleAddColumn()}
+                            disabled={!activeTable}
+                            onClick={() => void handleAddColumn()}
                           >
-                            <${Plus} size=${12} />
+                            <Plus size={12} />
                             添加列
                           </button>
                         </div>
-                        <div class="schema-pane-body" style=${{ padding: 0 }}>
-                          ${!activeTable
-                            ? html`<div class="workspace-empty">请先新建或选择表</div>`
+                        <div class="schema-pane-body" style={{ padding: 0 }}>
+                          {!activeTable
+                            ? (<div class="workspace-empty">请先新建或选择表</div>)
                             : activeTable.columns.length === 0
-                              ? html`<div class="workspace-empty">暂无列</div>`
-                              : html`
+                              ? (<div class="workspace-empty">暂无列</div>)
+                              : (
                                   <table class="config-table">
                                     <thead>
                                       <tr>
@@ -673,15 +699,15 @@ export function SettingsModal({
                                       </tr>
                                     </thead>
                                     <tbody>
-                                      ${activeTable.columns.map(
-                                        (col, idx) => html`
-                                          <tr key=${col.id}>
-                                            <td class="left">${columnDisplayName(col)}</td>
+                                      {activeTable.columns.map(
+                                        (col, idx) => (
+                                          <tr key={col.id}>
+                                            <td class="left">{columnDisplayName(col)}</td>
                                             <td>
                                               <input
                                                 type="checkbox"
-                                                checked=${col.is_quick}
-                                                onChange=${(e) =>
+                                                checked={col.is_quick}
+                                                onChange={(e) =>
                                                   handleToggleColumnFlag(
                                                     idx,
                                                     "is_quick",
@@ -692,8 +718,8 @@ export function SettingsModal({
                                             <td>
                                               <input
                                                 type="checkbox"
-                                                checked=${col.is_queried}
-                                                onChange=${(e) =>
+                                                checked={col.is_queried}
+                                                onChange={(e) =>
                                                   handleToggleColumnFlag(
                                                     idx,
                                                     "is_queried",
@@ -704,8 +730,8 @@ export function SettingsModal({
                                             <td>
                                               <input
                                                 type="checkbox"
-                                                checked=${col.is_unique}
-                                                onChange=${(e) =>
+                                                checked={col.is_unique}
+                                                onChange={(e) =>
                                                   handleToggleColumnFlag(
                                                     idx,
                                                     "is_unique",
@@ -716,8 +742,8 @@ export function SettingsModal({
                                             <td>
                                               <input
                                                 type="checkbox"
-                                                checked=${col.is_group}
-                                                onChange=${(e) =>
+                                                checked={col.is_group}
+                                                onChange={(e) =>
                                                   handleToggleColumnFlag(
                                                     idx,
                                                     "is_group",
@@ -728,8 +754,8 @@ export function SettingsModal({
                                             <td>
                                               <input
                                                 type="checkbox"
-                                                checked=${col.is_sort}
-                                                onChange=${(e) =>
+                                                checked={col.is_sort}
+                                                onChange={(e) =>
                                                   handleToggleColumnFlag(
                                                     idx,
                                                     "is_sort",
@@ -740,9 +766,9 @@ export function SettingsModal({
                                             <td>
                                               <input
                                                 type="checkbox"
-                                                checked=${col.sort_desc}
-                                                disabled=${!col.is_sort}
-                                                onChange=${(e) =>
+                                                checked={col.sort_desc}
+                                                disabled={!col.is_sort}
+                                                onChange={(e) =>
                                                   handleToggleColumnFlag(
                                                     idx,
                                                     "sort_desc",
@@ -753,17 +779,17 @@ export function SettingsModal({
                                             <td>
                                               <input
                                                 type="number"
-                                                min=${0}
+                                                min={0}
                                                 class="prio-input"
-                                                value=${col.id in prioDrafts ? prioDrafts[col.id] : col.sort_prio}
-                                                disabled=${!col.is_sort}
-                                                onInput=${(e) => {
+                                                value={col.id in prioDrafts ? prioDrafts[col.id] : col.sort_prio}
+                                                disabled={!col.is_sort}
+                                                onInput={(e) => {
                                                   const v = e.currentTarget.value;
                                                   setPrioDrafts((prev) => ({ ...prev, [col.id]: v }));
                                                 }}
-                                                onBlur=${(e) =>
+                                                onBlur={(e) =>
                                                   commitSortPrio(col.id, idx, e.currentTarget.value)}
-                                                onKeyDown=${(e) => {
+                                                onKeyDown={(e) => {
                                                   if (e.key === "Enter") {
                                                     e.currentTarget.blur();
                                                   }
@@ -773,8 +799,8 @@ export function SettingsModal({
                                             <td>
                                               <input
                                                 type="checkbox"
-                                                checked=${col.is_url}
-                                                onChange=${(e) =>
+                                                checked={col.is_url}
+                                                onChange={(e) =>
                                                   handleToggleColumnFlag(
                                                     idx,
                                                     "is_url",
@@ -785,67 +811,67 @@ export function SettingsModal({
                                             <td>
                                               <div
                                                 class="toolbar-group"
-                                                style=${{ justifyContent: "center", gap: 2 }}
+                                                style={{ justifyContent: "center", gap: 2 }}
                                               >
                                                 <button
                                                   type="button"
                                                   class="btn btn-ghost btn-sm btn-icon"
                                                   title="上移"
-                                                  disabled=${idx === 0}
-                                                  onClick=${() => handleMoveColumn(idx, -1)}
+                                                  disabled={idx === 0}
+                                                  onClick={() => handleMoveColumn(idx, -1)}
                                                 >
-                                                  <${ArrowUp} size=${12} />
+                                                  <ArrowUp size={12} />
                                                 </button>
                                                 <button
                                                   type="button"
                                                   class="btn btn-ghost btn-sm btn-icon"
                                                   title="下移"
-                                                  disabled=${idx === activeTable.columns.length - 1}
-                                                  onClick=${() => handleMoveColumn(idx, 1)}
+                                                  disabled={idx === activeTable.columns.length - 1}
+                                                  onClick={() => handleMoveColumn(idx, 1)}
                                                 >
-                                                  <${ArrowDown} size=${12} />
+                                                  <ArrowDown size={12} />
                                                 </button>
                                                 <button
                                                   type="button"
                                                   class="btn btn-danger-ghost btn-sm btn-icon"
                                                   title="删除"
-                                                  onClick=${() => void handleDropColumn(col)}
+                                                  onClick={() => void handleDropColumn(col)}
                                                 >
-                                                  <${Trash2} size=${12} />
+                                                  <Trash2 size={12} />
                                                 </button>
                                               </div>
                                             </td>
                                           </tr>
-                                        `,
+                                        ),
                                       )}
                                     </tbody>
                                   </table>
-                                `}
+                                )}
                         </div>
                       </div>
                     </div>
 
-                    <div style=${{ display: tab === "backup" ? undefined : "none" }}>
-                      <${BackupPanel}
-                        config=${config}
-                        hasUnsavedSettings=${isDirty}
-                        onConfigSaved=${(saved) => {
+                    <div style={{ display: tab === "backup" ? undefined : "none" }}>
+                      <BackupPanel
+                        config={config}
+                        hasUnsavedSettings={isDirty}
+                        onConfigSaved={(saved) => {
                           setConfig(saved);
                           onConfigMetaUpdated(saved);
                         }}
-                        onCsvImported=${async (table) => {
+                        onCsvImported={async (table) => {
                           setSchemaDirty(true);
                           setImportedTableId(table.id);
                           await reloadTables(table.id);
                         }}
-                        onConfirm=${showConfirm}
-                        onAlert=${showAlert}
-                        onBusyChange=${setBackupBusy}
+                        onConfirm={showConfirm}
+                        onAlert={showAlert}
+                        onBusyChange={setBackupBusy}
                       />
                     </div>
 
                     <div
-                      style=${{
+                      style={{
                         display: tab === "appearance" ? undefined : "none",
                       }}
                     >
@@ -855,7 +881,7 @@ export function SettingsModal({
                           <button
                             type="button"
                             class="btn btn-sm"
-                            onClick=${() => {
+                            onClick={() => {
                               setFontSizeInput(String(DEFAULT_GRID_CONFIG.font_size));
                               setRowHeightInput(String(DEFAULT_GRID_CONFIG.row_height));
                               updateGridDraft({ ...DEFAULT_GRID_CONFIG }, true);
@@ -867,49 +893,49 @@ export function SettingsModal({
                         <div class="form-grid-2">
                           <div class="form-field">
                             <label class="form-label">主题</label>
-                            <div ref=${themeSelectRef} class="custom-select-wrap">
+                            <div ref={themeSelectRef} class="custom-select-wrap">
                               <button
                                 type="button"
-                                class=${`custom-select-trigger ${themeMenuOpen ? "open" : ""}`}
-                                aria-expanded=${themeMenuOpen}
-                                onClick=${() => setThemeMenuOpen((prev) => !prev)}
+                                class={`custom-select-trigger ${themeMenuOpen ? "open" : ""}`}
+                                aria-expanded={themeMenuOpen}
+                                onClick={() => setThemeMenuOpen((prev) => !prev)}
                               >
-                                <span>${gridDraft.theme === "dark" ? "深色" : "浅色"}</span>
-                                <${ChevronDown} size=${14} class="custom-select-chevron" />
+                                <span>{gridDraft.theme === "dark" ? "深色" : "浅色"}</span>
+                                <ChevronDown size={14} class="custom-select-chevron" />
                               </button>
-                              ${themeMenuOpen &&
-                              html`
+                              {themeMenuOpen &&
+                              (
                                 <div class="custom-select-menu">
-                                  ${[
+                                  {[
                                     { value: "light", label: "浅色" },
                                     { value: "dark", label: "深色" },
                                   ].map((opt) => {
                                     const selected = gridDraft.theme === opt.value;
-                                    return html`
+                                    return (
                                       <button
-                                        key=${opt.value}
+                                        key={opt.value}
                                         type="button"
-                                        class=${`combo-item ${selected ? "selected" : ""}`}
-                                        onClick=${() => {
+                                        class={`combo-item ${selected ? "selected" : ""}`}
+                                        onClick={() => {
                                           updateGridDraft({ theme: opt.value }, true);
                                           setThemeMenuOpen(false);
                                         }}
                                       >
-                                        <span class="combo-item-label">${opt.label}</span>
-                                        ${selected && html`<span class="combo-item-check">✓</span>`}
+                                        <span class="combo-item-label">{opt.label}</span>
+                                        {selected && (<span class="combo-item-check">✓</span>)}
                                       </button>
-                                    `;
+                                    );
                                   })}
                                 </div>
-                              `}
+                              )}
                             </div>
                           </div>
                           <div class="form-field">
                             <label class="form-label">字体</label>
                             <input
                               class="input"
-                              value=${gridDraft.font_family}
-                              onInput=${(e) =>
+                              value={gridDraft.font_family}
+                              onInput={(e) =>
                                 updateGridDraft({ font_family: e.currentTarget.value })}
                             />
                           </div>
@@ -917,18 +943,18 @@ export function SettingsModal({
                             <label class="form-label">字号 (9 - 36)</label>
                             <input
                               type="number"
-                              min=${9}
-                              max=${36}
+                              min={9}
+                              max={36}
                               class="input"
-                              value=${fontSizeInput}
-                              onInput=${(e) => {
+                              value={fontSizeInput}
+                              onInput={(e) => {
                                 const raw = e.currentTarget.value;
                                 setFontSizeInput(raw);
                                 if (raw.trim() === "") return;
                                 const v = Number(raw);
                                 if (Number.isFinite(v)) updateGridDraft({ font_size: v });
                               }}
-                              onBlur=${() => {
+                              onBlur={() => {
                                 const v = fontSizeInput.trim() === "" ? DEFAULT_GRID_CONFIG.font_size : Number(fontSizeInput);
                                 const clamped = clampFontSize(v);
                                 setFontSizeInput(String(clamped));
@@ -940,18 +966,18 @@ export function SettingsModal({
                             <label class="form-label">行高 (20 - 96)</label>
                             <input
                               type="number"
-                              min=${20}
-                              max=${96}
+                              min={20}
+                              max={96}
                               class="input"
-                              value=${rowHeightInput}
-                              onInput=${(e) => {
+                              value={rowHeightInput}
+                              onInput={(e) => {
                                 const raw = e.currentTarget.value;
                                 setRowHeightInput(raw);
                                 if (raw.trim() === "") return;
                                 const v = Number(raw);
                                 if (Number.isFinite(v)) updateGridDraft({ row_height: v });
                               }}
-                              onBlur=${() => {
+                              onBlur={() => {
                                 const v = rowHeightInput.trim() === "" ? DEFAULT_GRID_CONFIG.row_height : Number(rowHeightInput);
                                 const clamped = clampRowHeight(v);
                                 setRowHeightInput(String(clamped));
@@ -963,20 +989,20 @@ export function SettingsModal({
                             <label class="form-label">分组分隔符</label>
                             <input
                               class="input"
-                              value=${gridDraft.group_separator}
+                              value={gridDraft.group_separator}
                               placeholder="留空不拆分"
-                              onInput=${(e) =>
+                              onInput={(e) =>
                                 updateGridDraft({ group_separator: e.currentTarget.value })}
                             />
                           </div>
                         </div>
 
-                        <div class="check-row" style=${{ marginTop: 12 }}>
+                        <div class="check-row" style={{ marginTop: 12 }}>
                           <label class="check-label">
                             <input
                               type="checkbox"
-                              checked=${gridDraft.font_bold}
-                              onChange=${(e) =>
+                              checked={gridDraft.font_bold}
+                              onChange={(e) =>
                                 updateGridDraft({ font_bold: e.currentTarget.checked })}
                             />
                             粗体
@@ -984,8 +1010,8 @@ export function SettingsModal({
                           <label class="check-label">
                             <input
                               type="checkbox"
-                              checked=${gridDraft.font_italic}
-                              onChange=${(e) =>
+                              checked={gridDraft.font_italic}
+                              onChange={(e) =>
                                 updateGridDraft({ font_italic: e.currentTarget.checked })}
                             />
                             斜体
@@ -993,8 +1019,8 @@ export function SettingsModal({
                           <label class="check-label">
                             <input
                               type="checkbox"
-                              checked=${gridDraft.show_lines}
-                              onChange=${(e) =>
+                              checked={gridDraft.show_lines}
+                              onChange={(e) =>
                                 updateGridDraft({ show_lines: e.currentTarget.checked })}
                             />
                             显示网格线
@@ -1008,7 +1034,7 @@ export function SettingsModal({
                           <h3 class="panel-section-title">实时预览</h3>
                         </div>
                         <div
-                          class=${`appearance-preview ${gridDraft.show_lines ? "show-lines" : ""}`}
+                          class={`appearance-preview ${gridDraft.show_lines ? "show-lines" : ""}`}
                         >
                           <div class="appearance-preview-head">
                             <div class="appearance-preview-cell row-num">#</div>
@@ -1016,49 +1042,49 @@ export function SettingsModal({
                             <div class="appearance-preview-cell">列 2</div>
                             <div class="appearance-preview-cell">列 3</div>
                           </div>
-                          ${[
+                          {[
                             ["1", "示例名称 A", `分组1${gridDraft.group_separator ? ` ${gridDraft.group_separator.trim()} ` : ""}分组2`, "https://example.com"],
                             ["2", "示例名称 B", "默认分组", "备注文本 123"],
                           ].map(
-                            ([num, c1, c2, c3]) => html`
+                            ([num, c1, c2, c3]) => (
                               <div
-                                key=${num}
+                                key={num}
                                 class="appearance-preview-row"
-                                style=${{
+                                style={{
                                   height: Math.min(96, Math.max(20, gridDraft.row_height || 30)),
                                 }}
                               >
-                                <div class="appearance-preview-cell row-num">${num}</div>
-                                <div class="appearance-preview-cell">${c1}</div>
-                                <div class="appearance-preview-cell">${c2}</div>
-                                <div class="appearance-preview-cell">${c3}</div>
+                                <div class="appearance-preview-cell row-num">{num}</div>
+                                <div class="appearance-preview-cell">{c1}</div>
+                                <div class="appearance-preview-cell">{c2}</div>
+                                <div class="appearance-preview-cell">{c3}</div>
                               </div>
-                            `,
+                            ),
                           )}
                         </div>
                       </div>
                     </div>
-                  <//>
-                `}
+                  </Fragment>
+                )}
           </div>
         </div>
 
         <div class="modal-footer spread">
-          <div>${isDirty && html`<span class="dirty-badge">有未保存的改动</span>`}</div>
+          <div>{isDirty && (<span class="dirty-badge">有未保存的改动</span>)}</div>
           <div class="toolbar-group">
             <button
               type="button"
               class="btn"
-              disabled=${saving || backupBusy}
-              onClick=${() => void requestClose()}
+              disabled={saving || backupBusy}
+              onClick={() => void requestClose()}
             >
               取消
             </button>
             <button
               type="button"
               class="btn btn-primary"
-              disabled=${loading || saving || backupBusy}
-              onClick=${() => void handleSave()}
+              disabled={loading || saving || backupBusy}
+              onClick={() => void handleSave()}
             >
               保存
             </button>
@@ -1066,28 +1092,28 @@ export function SettingsModal({
         </div>
       </div>
 
-      ${confirmState &&
-      html`
-        <${ConfirmDialog}
-          key=${confirmState.id}
-          title=${confirmState.title}
-          message=${confirmState.message}
-          actions=${confirmState.actions}
-          onAction=${closeConfirm}
-          onCancel=${() => closeConfirm("cancel")}
+      {confirmState &&
+      (
+        <ConfirmDialog
+          key={confirmState.id}
+          title={confirmState.title}
+          message={confirmState.message}
+          actions={confirmState.actions}
+          onAction={closeConfirm}
+          onCancel={() => closeConfirm("cancel")}
         />
-      `}
+      )}
 
-      ${inputState &&
-      html`
-        <${InputDialog}
-          title=${inputState.title}
-          initialValue=${inputState.initialValue}
-          placeholder=${inputState.placeholder}
-          onConfirm=${inputState.onConfirm}
-          onCancel=${() => setInputState(null)}
+      {inputState &&
+      (
+        <InputDialog
+          title={inputState.title}
+          initialValue={inputState.initialValue}
+          placeholder={inputState.placeholder}
+          onConfirm={inputState.onConfirm}
+          onCancel={() => setInputState(null)}
         />
-      `}
+      )}
     </div>
-  `;
+  );
 }

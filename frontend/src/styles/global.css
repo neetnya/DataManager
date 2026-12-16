@@ -1521,3 +1521,41 @@ button:disabled {
   font-style: normal;
   border-right-color: var(--border);
 }
+
+.combo-menu-modal {
+  z-index: 130;
+}
+
+.form-combo-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.form-combo-wrap .input {
+  width: 100%;
+  padding-right: 28px;
+}
+
+.form-combo-toggle {
+  position: absolute;
+  right: 3px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.form-combo-toggle:hover,
+.form-combo-toggle.open {
+  background: var(--bg-hover);
+  color: var(--text);
+}

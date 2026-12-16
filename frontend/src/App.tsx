@@ -1,5 +1,6 @@
-import { Fragment, html, useCallback, useEffect, useMemo, useRef, useState } from "./lib/html.js";
-import { getCurrentWindow, writeClipboardText } from "./lib/tauri.js";
+import { Fragment, type JSX, type RefObject } from "preact";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   FilterX,
   Moon,
@@ -9,14 +10,14 @@ import {
   Sun,
   Tag as TagIcon,
   Trash2,
-} from "./lib/icons.js";
-import { DataGrid } from "./components/DataGrid.js";
-import { ConfirmDialog, ContextMenu, InputDialog } from "./components/Dialogs.js";
-import { RowEditorModal } from "./components/RowEditorModal.js";
-import { SettingsModal } from "./components/SettingsModal.js";
-import { TagBar } from "./components/TagBar.js";
-import { TagEditorModal } from "./components/TagEditorModal.js";
-import { memoShallow } from "./lib/memo.js";
+} from "lucide-preact";
+import { DataGrid, type DataGridHandle, type FocusedCell } from "./components/DataGrid";
+import { ConfirmDialog, ContextMenu, InputDialog, type ContextMenuEntry, type DialogAction } from "./components/Dialogs";
+import { RowEditorModal } from "./components/RowEditorModal";
+import { SettingsModal } from "./components/SettingsModal";
+import { TagBar } from "./components/TagBar";
+import { TagEditorModal, type TagEditorTarget } from "./components/TagEditorModal";
+import { memo } from "preact/compat";
 import {
   DEFAULT_GRID_CONFIG,
   api,
@@ -25,27 +26,83 @@ import {
   hasAnyFilter,
   hasQuickQueryPair,
   splitGroupValues,
-} from "./lib/api.js";
+} from "./lib/api";
+import type {
+  CellPatch,
+  ColumnMeta,
+  ColumnWidthUpdate,
+  DataRow,
+  DeletedGroupTagSnapshot,
+  DeleteRowsResult,
+  GridConfig,
+  QuerySpec,
+  SessionPayload,
+  TableMeta,
+  TableViewData,
+  Tag,
+  TagSummary,
+} from "./lib/types";
+
+interface ToastHandle {
+  show: (text: string) => void;
+}
+
+type UndoEntry =
+  | {
+      kind: "cells";
+      revertPatches: CellPatch[];
+      purgedGroupTags: DeletedGroupTagSnapshot[];
+    }
+  | {
+      kind: "delete_rows";
+      snapshot: DeleteRowsResult;
+      previousOrder: number[];
+    };
+
+type RowEditorState =
+  | { mode: "add" }
+  | { mode: "edit"; rowId: number; values: string[] };
+
+interface ContextMenuState {
+  x: number;
+  y: number;
+  entries: ContextMenuEntry[];
+}
+
+interface DialogItem {
+  id: number;
+  title: string;
+  message: string;
+  actions: DialogAction[];
+  resolve: (actionId: string) => void;
+}
+
+interface InputDialogState {
+  title: string;
+  initialValue?: string;
+  placeholder?: string;
+  onConfirm: (value: string) => Promise<string | null | void> | string | null | void;
+}
 
 const MAX_UNDO = 10;
 
 // 拖动 DataGrid / TagBar 的 props 未变时跳过重渲染（Toast、弹窗变化不再波及表格）
-const MemoDataGrid = memoShallow(DataGrid);
-const MemoTagBar = memoShallow(TagBar);
+const MemoDataGrid = memo(DataGrid);
+const MemoTagBar = memo(TagBar);
 
-function useStableCallback(fn) {
+function useStableCallback<Args extends unknown[], R>(fn: (...args: Args) => R): (...args: Args) => R {
   const ref = useRef(fn);
   ref.current = fn;
-  return useCallback((...args) => ref.current(...args), []);
+  return useCallback((...args: Args) => ref.current(...args), []);
 }
 
 // 独立的 Toast 组件：toast 文案变化只重渲染自身，不触发 App / DataGrid 重渲染
-function ToastHost({ apiRef }) {
-  const [msg, setMsg] = useState(null);
-  const timerRef = useRef(null);
+function ToastHost({ apiRef }: { apiRef: RefObject<ToastHandle | null> }) {
+  const [msg, setMsg] = useState<string | null>(null);
+  const timerRef = useRef<number | null>(null);
   useEffect(() => {
     apiRef.current = {
-      show: (text) => {
+      show: (text: string) => {
         setMsg(text);
         if (timerRef.current !== null) window.clearTimeout(timerRef.current);
         timerRef.current = window.setTimeout(() => {
@@ -59,14 +116,14 @@ function ToastHost({ apiRef }) {
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
     };
   }, [apiRef]);
-  return msg ? html`<div class="toast">${msg}</div>` : null;
+  return msg ? (<div class="toast">{msg}</div>) : null;
 }
 
-function columnsSignature(columns) {
+function columnsSignature(columns: ColumnMeta[] | undefined): string {
   return JSON.stringify((columns ?? []).map((c) => ({ ...c, width_ratio: null })));
 }
 
-function applyGridAppearance(grid) {
+function applyGridAppearance(grid: GridConfig): void {
   const root = document.documentElement;
   root.setAttribute("data-theme", grid.theme === "dark" ? "dark" : "light");
   const family = grid.font_family.trim()
@@ -79,7 +136,7 @@ function applyGridAppearance(grid) {
   root.style.setProperty("--grid-row-height", `${Math.min(96, Math.max(20, grid.row_height || 30))}px`);
 }
 
-function emptyView() {
+function emptyView(): TableViewData {
   return {
     rows: [],
     total_count: 0,
@@ -93,35 +150,35 @@ function emptyView() {
 }
 
 export default function App() {
-  const gridRef = useRef(null);
-  const filterTimerRef = useRef(null);
-  const widthTimerRef = useRef(null);
-  const toastApiRef = useRef(null);
+  const gridRef = useRef<DataGridHandle | null>(null);
+  const filterTimerRef = useRef<number | null>(null);
+  const widthTimerRef = useRef<number | null>(null);
+  const toastApiRef = useRef<ToastHandle | null>(null);
   const loadSeqRef = useRef(0);
   const undoBusyRef = useRef(false);
   const themeBusyRef = useRef(false);
-  const pendingWidthsRef = useRef(new Map());
-  const dialogQueueRef = useRef([]);
-  const dialogActiveRef = useRef(null);
+  const pendingWidthsRef = useRef(new Map<number, ColumnWidthUpdate[]>());
+  const dialogQueueRef = useRef<DialogItem[]>([]);
+  const dialogActiveRef = useRef<DialogItem | null>(null);
   const dialogIdRef = useRef(0);
 
   const [ready, setReady] = useState(false);
-  const [tables, setTables] = useState([]);
+  const [tables, setTables] = useState<TableMeta[]>([]);
   const [activeGridConfig, setActiveGridConfig] = useState(DEFAULT_GRID_CONFIG);
-  const [activeTableId, setActiveTableId] = useState(null);
-  const [spec, setSpec] = useState(emptyQuerySpec);
-  const [view, setView] = useState(emptyView);
-  const [displayOrder, setDisplayOrder] = useState([]);
-  const [focusedCell, setFocusedCell] = useState(null);
-  const [selectedRowIds, setSelectedRowIds] = useState(() => new Set());
-  const [undoStack, setUndoStack] = useState([]);
+  const [activeTableId, setActiveTableId] = useState<number | null>(null);
+  const [spec, setSpec] = useState<QuerySpec>(emptyQuerySpec);
+  const [view, setView] = useState<TableViewData>(emptyView);
+  const [displayOrder, setDisplayOrder] = useState<number[]>([]);
+  const [focusedCell, setFocusedCell] = useState<FocusedCell | null>(null);
+  const [selectedRowIds, setSelectedRowIds] = useState<Set<number>>(() => new Set());
+  const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [rowEditorState, setRowEditorState] = useState(null);
-  const [tagTarget, setTagTarget] = useState(null);
-  const [contextMenu, setContextMenu] = useState(null);
-  const [dialog, setDialog] = useState(null);
-  const [inputDialog, setInputDialog] = useState(null);
+  const [rowEditorState, setRowEditorState] = useState<RowEditorState | null>(null);
+  const [tagTarget, setTagTarget] = useState<TagEditorTarget | null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [dialog, setDialog] = useState<DialogItem | null>(null);
+  const [inputDialog, setInputDialog] = useState<InputDialogState | null>(null);
 
   const specRef = useRef(spec);
   specRef.current = spec;
@@ -138,7 +195,7 @@ export default function App() {
   const viewRowsRef = useRef(view.rows);
   viewRowsRef.current = view.rows;
 
-  const showToast = useCallback((msg) => {
+  const showToast = useCallback((msg: string) => {
     toastApiRef.current?.show(msg);
   }, []);
 
@@ -171,8 +228,8 @@ export default function App() {
 
   // 弹窗队列：同一时间只显示一个，alert 不会取消正在等待的 confirm（排队依次显示）
   const promptActions = useCallback(
-    (title, message, actions) =>
-      new Promise((resolve) => {
+    (title: string, message: string, actions: DialogAction[]) =>
+      new Promise<string>((resolve) => {
         const item = { id: ++dialogIdRef.current, title, message, actions, resolve };
         if (dialogActiveRef.current) {
           dialogQueueRef.current.push(item);
@@ -184,7 +241,7 @@ export default function App() {
     [],
   );
 
-  const closeDialog = useCallback((actionId) => {
+  const closeDialog = useCallback((actionId: string) => {
     const cur = dialogActiveRef.current;
     if (!cur) return;
     const next = dialogQueueRef.current.shift() ?? null;
@@ -194,14 +251,14 @@ export default function App() {
   }, []);
 
   const showAlert = useCallback(
-    (title, message) => {
+    (title: string, message: string) => {
       void promptActions(title, message, [{ id: "ok", label: "确定", variant: "primary" }]);
     },
     [promptActions],
   );
 
   const showConfirm = useCallback(
-    async (title, message, confirmLabel = "确定", danger = false) => {
+    async (title: string, message: string, confirmLabel = "确定", danger = false): Promise<boolean> => {
       const id = await promptActions(title, message, [
         { id: "cancel", label: "取消" },
         { id: "ok", label: confirmLabel, variant: danger ? "danger" : "primary" },
@@ -212,7 +269,7 @@ export default function App() {
   );
 
   const fetchTableView = useCallback(
-    async (tableId, querySpec, resetSort) => {
+    async (tableId: number, querySpec: QuerySpec, resetSort: boolean): Promise<TableViewData | null> => {
       // 返回 null 表示：已过期（切表/被新请求取代）或加载失败；返回对象（rows 可为空）才代表真实结果。
       if (tableId !== activeTableIdRef.current) return null;
       const seq = ++loadSeqRef.current;
@@ -224,7 +281,7 @@ export default function App() {
         setSelectedRowIds((prev) => {
           if (prev.size === 0) return prev;
           let changed = false;
-          const next = new Set();
+          const next = new Set<number>();
           for (const id of prev) {
             if (visibleIds.has(id)) next.add(id);
             else changed = true;
@@ -245,7 +302,7 @@ export default function App() {
               if (pruned.length !== prev.length) base = pruned;
             }
             const known = new Set(base);
-            const appended = [];
+            const appended: number[] = [];
             for (const row of data.rows) {
               if (!known.has(row.rid)) appended.push(row.rid);
             }
@@ -264,7 +321,7 @@ export default function App() {
   );
 
   const switchTable = useCallback(
-    async (tableId) => {
+    async (tableId: number | null) => {
       if (filterTimerRef.current !== null) {
         window.clearTimeout(filterTimerRef.current);
         filterTimerRef.current = null;
@@ -324,9 +381,9 @@ export default function App() {
   // 监听非最大化状态下的窗口尺寸并防抖写入 config.json
   useEffect(() => {
     let disposed = false;
-    let timer = null;
-    let unlisten = null;
-    let win;
+    let timer: number | null = null;
+    let unlisten: (() => void) | null = null;
+    let win: ReturnType<typeof getCurrentWindow>;
     try {
       win = getCurrentWindow();
     } catch {
@@ -374,10 +431,10 @@ export default function App() {
   // 严格维持 displayOrder，避免编辑/新增/筛选导致行顺序跳动
   const orderedRows = useMemo(() => {
     if (view.rows.length === 0) return [];
-    const byId = new Map();
+    const byId = new Map<number, DataRow>();
     for (const r of view.rows) byId.set(r.rid, r);
-    const out = [];
-    const placed = new Set();
+    const out: DataRow[] = [];
+    const placed = new Set<number>();
     for (const rid of displayOrder) {
       const row = byId.get(rid);
       if (row) {
@@ -391,7 +448,7 @@ export default function App() {
     return out;
   }, [displayOrder, view.rows]);
 
-  const pushUndo = useCallback((entry) => {
+  const pushUndo = useCallback((entry: UndoEntry) => {
     setUndoStack((prev) => {
       const next = [...prev, entry];
       const trimmed = next.length > MAX_UNDO ? next.slice(next.length - MAX_UNDO) : next;
@@ -461,7 +518,15 @@ export default function App() {
 
   // 窗口级快捷键（对齐 WPF MainWindow.OnWindowPreviewKeyDown）：
   // Ctrl+F 快捷查询（同时阻止 WebView 原生查找）、Ctrl+Z 撤销、Ctrl+N 新建行、Ctrl+Shift+C 清除筛选
-  const shortcutsRef = useRef({
+  const shortcutsRef = useRef<{
+    canQuickQuery: boolean;
+    canAddRow: boolean;
+    canEditRow: boolean;
+    filteredActive: boolean;
+    handleQuickQuery: () => Promise<void> | void;
+    handleClearFilters: () => void;
+    handleOpenEditRow: () => void;
+  }>({
     canQuickQuery: false,
     canAddRow: false,
     canEditRow: false,
@@ -482,11 +547,29 @@ export default function App() {
     };
   }, [hasModal]);
 
+  // 屏蔽非文本输入区域的浏览器原生右键菜单（输入框内保留原生复制/粘贴）
   useEffect(() => {
-    const onKeyDown = (e) => {
+    const onContextMenu = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+    };
+    window.addEventListener("contextmenu", onContextMenu);
+    return () => window.removeEventListener("contextmenu", onContextMenu);
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
       const lower = (e.key || "").toLowerCase();
-      const target = e.target;
+      const target = e.target as HTMLElement | null;
       const isCellEditing = Boolean(target?.classList?.contains?.("cell-editor"));
       const isTextInput = Boolean(
         target &&
@@ -548,7 +631,7 @@ export default function App() {
   }, [handleUndo, hasModal]);
 
   const scheduleFilterQuery = useCallback(
-    (nextSpec, immediate) => {
+    (nextSpec: QuerySpec, immediate: boolean) => {
       setSpec(nextSpec);
       specRef.current = nextSpec;
       const tableId = activeTableIdRef.current;
@@ -570,7 +653,7 @@ export default function App() {
   );
 
   const handleColumnFilterChange = useCallback(
-    (columnId, value, immediate = false) => {
+    (columnId: number, value: string, immediate = false) => {
       const prev = specRef.current;
       const nextFilters = { ...prev.column_filters };
       const key = String(columnId);
@@ -594,7 +677,7 @@ export default function App() {
   );
 
   const handleToggleEmptyColumn = useCallback(
-    (columnId) => {
+    (columnId: number) => {
       const prev = specRef.current;
       const exists = prev.empty_columns.includes(columnId);
       const nextEmpty = exists
@@ -625,7 +708,7 @@ export default function App() {
   );
 
   const handleToggleTagFilter = useCallback(
-    (tagName) => {
+    (tagName: string) => {
       const prev = specRef.current;
       const nextTag = prev.tag_filter === tagName ? null : tagName;
       scheduleFilterQuery({ ...prev, tag_filter: nextTag }, true);
@@ -638,7 +721,7 @@ export default function App() {
   }, [scheduleFilterQuery]);
 
   const handleInsertRow = useCallback(
-    async (values) => {
+    async (values: string[]) => {
       const tableId = activeTableIdRef.current;
       if (tableId === null) return;
       const newRid = await api.insertRow(tableId, values);
@@ -656,15 +739,15 @@ export default function App() {
   );
 
   const handleCommitCellEdit = useCallback(
-    async (patches, options = {}) => {
+    async (patches: CellPatch[], options: { rethrow?: boolean } = {}) => {
       const table = tablesRef.current.find((t) => t.id === activeTableIdRef.current) ?? null;
       if (!table || patches.length === 0) return;
-      const colIdxById = new Map();
+      const colIdxById = new Map<number, number>();
       table.columns.forEach((c, idx) => colIdxById.set(c.id, idx));
-      const rowById = new Map();
+      const rowById = new Map<number, DataRow>();
       viewRowsRef.current.forEach((r) => rowById.set(r.rid, r));
 
-      const revertPatches = [];
+      const revertPatches: CellPatch[] = [];
       let skipped = 0;
       for (const p of patches) {
         const row = rowById.get(p.row_id);
@@ -779,7 +862,7 @@ export default function App() {
   }, [activeTable, fetchTableView, orderedRows, scheduleFilterQuery, showAlert]);
 
   const handleOpenEditRow = useCallback(
-    (explicitRow = null) => {
+    (explicitRow: DataRow | null = null) => {
       if (!activeTable || activeTable.columns.length === 0) return;
       let row = explicitRow;
       if (!row && focusedCell) {
@@ -795,12 +878,12 @@ export default function App() {
   );
 
   const handleUpdateRow = useCallback(
-    async (rowId, nextValues) => {
+    async (rowId: number, nextValues: string[]) => {
       const table = activeTable;
       if (!table) return;
       const existing = orderedRows.find((r) => r.rid === rowId);
       if (!existing) return;
-      const patches = [];
+      const patches: CellPatch[] = [];
       table.columns.forEach((col, idx) => {
         const nextVal = nextValues[idx] ?? "";
         if ((existing.values[idx] ?? "") !== nextVal) {
@@ -835,7 +918,7 @@ export default function App() {
   }, [activeTable, focusedCell, orderedRows, selectedRowIds]);
 
   const handleDeleteTagWithConfirm = useCallback(
-    async (tag) => {
+    async (tag: Pick<Tag, "id" | "name">) => {
       const tableId = activeTableIdRef.current;
       if (tableId === null) return;
       const affected = await api.countTagAffectedRows(tableId, tag.id);
@@ -858,7 +941,7 @@ export default function App() {
   );
 
   const handleTagContextMenu = useCallback(
-    (e, tag) => {
+    (e: JSX.TargetedMouseEvent<HTMLElement>, tag: TagSummary) => {
       const tableId = activeTableIdRef.current;
       if (tableId === null) return;
       setContextMenu({
@@ -931,7 +1014,7 @@ export default function App() {
   );
 
   const handleCellContextMenu = useCallback(
-    (e, row, colIndex, col) => {
+    (e: JSX.TargetedMouseEvent<HTMLDivElement>, row: DataRow, colIndex: number, col: ColumnMeta) => {
       const tableId = activeTableIdRef.current;
       if (tableId === null) return;
       const val = row.values[colIndex] ?? "";
@@ -942,12 +1025,12 @@ export default function App() {
           : [row];
       const targetRowIds = targetRows.map((r) => r.rid);
       const targetCellValues = targetRows.map((r) => r.values[colIndex] ?? "");
-      const tagById = new Map();
+      const tagById = new Map<number, Tag>();
       view.tags.forEach((t) => tagById.set(t.id, t));
 
-      const allGroupParts = [];
+      const allGroupParts: string[] = [];
       if (col.is_group) {
-        const seenParts = new Set();
+        const seenParts = new Set<string>();
         for (const rawVal of targetCellValues) {
           for (const part of splitGroupValues(rawVal, activeGridConfig.group_separator)) {
             if (!seenParts.has(part)) {
@@ -958,7 +1041,7 @@ export default function App() {
         }
       }
 
-      const entries = [
+      const entries: ContextMenuEntry[] = [
         {
           type: "item",
           id: "edit-row",
@@ -992,7 +1075,7 @@ export default function App() {
 
       if (col.is_group) {
         const partSet = new Set(allGroupParts);
-        const tagToParts = new Map();
+        const tagToParts = new Map<number, string[]>();
         for (const link of view.group_tags) {
           if (link.column_id === col.id && partSet.has(link.group_value)) {
             const list = tagToParts.get(link.tag_id) ?? [];
@@ -1000,7 +1083,7 @@ export default function App() {
             tagToParts.set(link.tag_id, list);
           }
         }
-        const groupEntries = [];
+        const groupEntries: ContextMenuEntry[] = [];
         for (const [tagId, matchedParts] of tagToParts.entries()) {
           const t = tagById.get(tagId);
           if (!t) continue;
@@ -1029,7 +1112,7 @@ export default function App() {
         }
       } else {
         const rowIdSet = new Set(targetRowIds);
-        const tagToRowIds = new Map();
+        const tagToRowIds = new Map<number, number[]>();
         for (const link of view.row_tags) {
           if (rowIdSet.has(link.row_id)) {
             const list = tagToRowIds.get(link.tag_id) ?? [];
@@ -1037,7 +1120,7 @@ export default function App() {
             tagToRowIds.set(link.tag_id, list);
           }
         }
-        const rowEntries = [];
+        const rowEntries: ContextMenuEntry[] = [];
         for (const [tagId, matchedRowIds] of tagToRowIds.entries()) {
           const t = tagById.get(tagId);
           if (!t) continue;
@@ -1096,7 +1179,7 @@ export default function App() {
                 );
                 if (!ok) return;
               }
-              const errors = [];
+              const errors: string[] = [];
               for (const url of selectedUrls) {
                 try {
                   await api.openUrl(url);
@@ -1140,7 +1223,7 @@ export default function App() {
     ],
   );
 
-  const handleSaveColumnWidths = useCallback((widths) => {
+  const handleSaveColumnWidths = useCallback((widths: ColumnWidthUpdate[]) => {
     const tableId = activeTableIdRef.current;
     if (tableId === null) return;
     const ratioMap = new Map(widths.map((w) => [w.column_id, w.width_ratio]));
@@ -1192,7 +1275,7 @@ export default function App() {
   }, [showToast]);
 
   const handleSettingsCommitted = useCallback(
-    (payload, preferredTableId) => {
+    (payload: SessionPayload, preferredTableId: number | null) => {
       const prevActiveId = activeTableIdRef.current;
       const prevTable = tablesRef.current.find((t) => t.id === prevActiveId) ?? null;
       const prevSep = gridConfigRef.current.group_separator;
@@ -1225,30 +1308,34 @@ export default function App() {
     [fetchTableView, switchTable],
   );
 
-  const handleSettingsDiscarded = useCallback((payload) => {
-    setSettingsOpen(false);
-    setTables(payload.tables);
-    setActiveGridConfig(payload.config.grid);
-    applyGridAppearance(payload.config.grid);
-  }, []);
+  const handleSettingsDiscarded = useCallback(
+    (payload: { tables: TableMeta[]; config: { grid: GridConfig } } | null) => {
+      setSettingsOpen(false);
+      if (!payload) return;
+      setTables(payload.tables);
+      setActiveGridConfig(payload.config.grid);
+      applyGridAppearance(payload.config.grid);
+    },
+    [],
+  );
 
-  const stableSelectionChange = useStableCallback((focused, selected) => {
+  const stableSelectionChange = useStableCallback((focused: FocusedCell | null, selected: Set<number>) => {
     setFocusedCell(focused);
     setSelectedRowIds(selected);
   });
   const stableDeleteSelected = useStableCallback(() => {
     void handleDeleteSelected();
   });
-  const stableOpenUrl = useStableCallback((url) => {
+  const stableOpenUrl = useStableCallback((url: string) => {
     void api.openUrl(url).catch((err) => showAlert("打开链接失败", errorMessage(err)));
   });
-  const stableCellContextMenu = useStableCallback((e, row, colIndex, col) => {
+  const stableCellContextMenu = useStableCallback((e: JSX.TargetedMouseEvent<HTMLDivElement>, row: DataRow, colIndex: number, col: ColumnMeta) => {
     handleCellContextMenu(e, row, colIndex, col);
   });
   const stableEditRow = useStableCallback(() => {
     handleOpenEditRow();
   });
-  const stableGridAlert = useStableCallback((title, msg) => {
+  const stableGridAlert = useStableCallback((title: string, msg: string) => {
     showAlert(title, msg);
   });
 
@@ -1270,7 +1357,7 @@ export default function App() {
     handleOpenEditRow,
   };
 
-  return html`
+  return (
     <div class="app-shell">
       <header class="toolbar">
         <div class="toolbar-group">
@@ -1279,20 +1366,20 @@ export default function App() {
             class="btn btn-icon"
             title="设置"
             aria-label="设置"
-            onClick=${handleOpenSettings}
+            onClick={handleOpenSettings}
           >
-            <${Settings} size=${15} />
+            <Settings size={15} />
           </button>
           <button
             type="button"
             class="btn btn-ghost btn-icon"
-            title=${activeGridConfig.theme === "dark" ? "切换浅色" : "切换深色"}
+            title={activeGridConfig.theme === "dark" ? "切换浅色" : "切换深色"}
             aria-label="切换主题"
-            onClick=${() => void handleToggleTheme()}
+            onClick={() => void handleToggleTheme()}
           >
-            ${activeGridConfig.theme === "dark"
-              ? html`<${Sun} size=${15} />`
-              : html`<${Moon} size=${15} />`}
+            {activeGridConfig.theme === "dark"
+              ? (<Sun size={15} />)
+              : (<Moon size={15} />)}
           </button>
         </div>
 
@@ -1301,159 +1388,159 @@ export default function App() {
             type="button"
             class="btn"
             title="添加新行 (Ctrl+N)"
-            disabled=${!canAddRow}
-            onClick=${() => setRowEditorState({ mode: "add" })}
+            disabled={!canAddRow}
+            onClick={() => setRowEditorState({ mode: "add" })}
           >
-            <${Plus} size=${14} />
+            <Plus size={14} />
             添加
           </button>
-          <button type="button" class="btn" disabled=${!canTag} onClick=${handleOpenTagModal}>
-            <${TagIcon} size=${13} />
+          <button type="button" class="btn" disabled={!canTag} onClick={handleOpenTagModal}>
+            <TagIcon size={13} />
             添加标签
           </button>
           <button
             type="button"
             class="btn"
-            disabled=${!canDelete}
-            onClick=${() => void handleDeleteSelected()}
+            disabled={!canDelete}
+            onClick={() => void handleDeleteSelected()}
           >
-            <${Trash2} size=${13} />
+            <Trash2 size={13} />
             删除行
           </button>
-          ${canQuickQuery &&
-          html`
+          {canQuickQuery &&
+          (
             <button
               type="button"
               class="btn btn-primary"
               title="快捷查询 (Ctrl+F)"
-              onClick=${() => void handleQuickQuery()}
+              onClick={() => void handleQuickQuery()}
             >
-              <${Search} size=${13} />
+              <Search size={13} />
               快捷查询
             </button>
-          `}
-          ${filteredActive &&
-          html`
+          )}
+          {filteredActive &&
+          (
             <button
               type="button"
               class="btn"
               title="清除所有筛选 (Ctrl+Shift+C)"
-              onClick=${handleClearFilters}
+              onClick={handleClearFilters}
             >
-              <${FilterX} size=${13} />
+              <FilterX size={13} />
               清除筛选
             </button>
-          `}
+          )}
         </div>
       </header>
 
       <div class="app-body">
         <aside class="sidebar">
-          ${!ready
+          {!ready
             ? null
             : tables.length === 0
-              ? html`<div class="sidebar-empty">点击齿轮建表</div>`
+              ? (<div class="sidebar-empty">点击齿轮建表</div>)
               : tables.map(
-                  (t) => html`
+                  (t) => (
                     <button
-                      key=${t.id}
+                      key={t.id}
                       type="button"
-                      class=${`sidebar-item ${t.id === activeTableId ? "active" : ""}`}
-                      title=${t.name}
-                      onClick=${() => {
+                      class={`sidebar-item ${t.id === activeTableId ? "active" : ""}`}
+                      title={t.name}
+                      onClick={() => {
                         if (t.id !== activeTableId) void switchTable(t.id);
                       }}
                     >
-                      <span class="sidebar-item-label">${t.name}</span>
+                      <span class="sidebar-item-label">{t.name}</span>
                     </button>
-                  `,
+                  ),
                 )}
         </aside>
 
         <main class="workspace">
-          ${!activeTable
-            ? html`<div class="workspace-empty">${ready ? "点击齿轮建表" : ""}</div>`
+          {!activeTable
+            ? (<div class="workspace-empty">{ready ? "点击齿轮建表" : ""}</div>)
             : activeTable.columns.length === 0
-              ? html`<div class="workspace-empty">当前表暂无列</div>`
-              : html`
-                  <${Fragment}>
-                    <${MemoTagBar}
-                      tags=${view.tag_summaries}
-                      activeTag=${spec.tag_filter}
-                      onToggleTag=${handleToggleTagFilter}
-                      onTagContextMenu=${handleTagContextMenu}
+              ? (<div class="workspace-empty">当前表暂无列</div>)
+              : (
+                  <Fragment>
+                    <MemoTagBar
+                      tags={view.tag_summaries}
+                      activeTag={spec.tag_filter}
+                      onToggleTag={handleToggleTagFilter}
+                      onTagContextMenu={handleTagContextMenu}
                     />
-                    <${MemoDataGrid}
-                      apiRef=${gridRef}
-                      tableId=${activeTable.id}
-                      columns=${activeTable.columns}
-                      rows=${orderedRows}
-                      rowHeight=${activeGridConfig.row_height}
-                      showLines=${activeGridConfig.show_lines}
-                      groupSeparator=${activeGridConfig.group_separator}
-                      columnFilters=${spec.column_filters}
-                      emptyColumns=${spec.empty_columns}
-                      quickFilterColumnId=${spec.quick_filter_column_id}
-                      quickFilterText=${spec.quick_filter_text}
-                      groupCandidates=${view.group_candidates}
-                      tags=${view.tags}
-                      rowTags=${view.row_tags}
-                      groupTags=${view.group_tags}
-                      focusedCell=${focusedCell}
-                      selectedRowIds=${selectedRowIds}
-                      onSelectionChange=${stableSelectionChange}
-                      onColumnFilterChange=${handleColumnFilterChange}
-                      onToggleEmptyColumn=${handleToggleEmptyColumn}
-                      onCommitCellEdit=${handleCommitCellEdit}
-                      onDeleteSelected=${stableDeleteSelected}
-                      onOpenUrl=${stableOpenUrl}
-                      onSaveColumnWidths=${handleSaveColumnWidths}
-                      onCellContextMenu=${stableCellContextMenu}
-                      onEditRow=${stableEditRow}
-                      onAlert=${stableGridAlert}
+                    <MemoDataGrid
+                      apiRef={gridRef}
+                      tableId={activeTable.id}
+                      columns={activeTable.columns}
+                      rows={orderedRows}
+                      rowHeight={activeGridConfig.row_height}
+                      showLines={activeGridConfig.show_lines}
+                      groupSeparator={activeGridConfig.group_separator}
+                      columnFilters={spec.column_filters}
+                      emptyColumns={spec.empty_columns}
+                      quickFilterColumnId={spec.quick_filter_column_id}
+                      quickFilterText={spec.quick_filter_text ?? ""}
+                      groupCandidates={view.group_candidates}
+                      tags={view.tags}
+                      rowTags={view.row_tags}
+                      groupTags={view.group_tags}
+                      focusedCell={focusedCell}
+                      selectedRowIds={selectedRowIds}
+                      onSelectionChange={stableSelectionChange}
+                      onColumnFilterChange={handleColumnFilterChange}
+                      onToggleEmptyColumn={handleToggleEmptyColumn}
+                      onCommitCellEdit={handleCommitCellEdit}
+                      onDeleteSelected={stableDeleteSelected}
+                      onOpenUrl={stableOpenUrl}
+                      onSaveColumnWidths={handleSaveColumnWidths}
+                      onCellContextMenu={stableCellContextMenu}
+                      onEditRow={stableEditRow}
+                      onAlert={stableGridAlert}
                     />
                     <footer class="status-bar">
                       <div class="status-bar-group">
                         <span>
-                          ${view.filtered
+                          {view.filtered
                             ? `${orderedRows.length} / ${view.total_count} 行`
                             : `${view.total_count} 行`}
                         </span>
-                        ${selectedRowIds.size > 0 && html`<span>已选 ${selectedRowIds.size} 行</span>`}
+                        {selectedRowIds.size > 0 && (<span>已选 {selectedRowIds.size} 行</span>)}
                       </div>
                       <div class="status-bar-group">
-                        ${undoStack.length > 0 && html`<span>可撤销 ${undoStack.length}</span>`}
+                        {undoStack.length > 0 && (<span>可撤销 {undoStack.length}</span>)}
                       </div>
                     </footer>
-                  <//>
-                `}
+                  </Fragment>
+                )}
         </main>
       </div>
 
-      ${rowEditorState &&
+      {rowEditorState &&
       activeTable &&
-      html`
-        <${RowEditorModal}
-          mode=${rowEditorState.mode}
-          initialValues=${rowEditorState.mode === "edit" ? rowEditorState.values : null}
-          columns=${activeTable.columns}
-          groupCandidates=${view.group_candidates}
-          onSubmit=${(values) =>
+      (
+        <RowEditorModal
+          mode={rowEditorState.mode}
+          initialValues={rowEditorState.mode === "edit" ? rowEditorState.values : null}
+          columns={activeTable.columns}
+          groupCandidates={view.group_candidates}
+          onSubmit={(values) =>
             rowEditorState.mode === "edit"
               ? handleUpdateRow(rowEditorState.rowId, values)
               : handleInsertRow(values)}
-          onClose=${() => setRowEditorState(null)}
+          onClose={() => setRowEditorState(null)}
         />
-      `}
+      )}
 
-      ${tagTarget &&
+      {tagTarget &&
       activeTable &&
-      html`
-        <${TagEditorModal}
-          target=${tagTarget}
-          view=${view}
-          groupSeparator=${activeGridConfig.group_separator}
-          onAddRowTags=${async (rowIds, name) => {
+      (
+        <TagEditorModal
+          target={tagTarget}
+          view={view}
+          groupSeparator={activeGridConfig.group_separator}
+          onAddRowTags={async (rowIds, name) => {
             const tid = activeTable.id;
             try {
               for (const rid of rowIds) {
@@ -1463,7 +1550,7 @@ export default function App() {
               await fetchTableView(tid, specRef.current, false);
             }
           }}
-          onRemoveRowTags=${async (rowIds, tagId) => {
+          onRemoveRowTags={async (rowIds, tagId) => {
             const tid = activeTable.id;
             try {
               for (const rid of rowIds) {
@@ -1473,7 +1560,7 @@ export default function App() {
               await fetchTableView(tid, specRef.current, false);
             }
           }}
-          onAddGroupTags=${async (colId, groupValues, name) => {
+          onAddGroupTags={async (colId, groupValues, name) => {
             const tid = activeTable.id;
             try {
               for (const gv of groupValues) {
@@ -1483,7 +1570,7 @@ export default function App() {
               await fetchTableView(tid, specRef.current, false);
             }
           }}
-          onRemoveGroupTags=${async (colId, groupValues, tagId) => {
+          onRemoveGroupTags={async (colId, groupValues, tagId) => {
             const tid = activeTable.id;
             try {
               for (const gv of groupValues) {
@@ -1493,59 +1580,59 @@ export default function App() {
               await fetchTableView(tid, specRef.current, false);
             }
           }}
-          onDeleteTag=${handleDeleteTagWithConfirm}
-          onClose=${() => setTagTarget(null)}
+          onDeleteTag={handleDeleteTagWithConfirm}
+          onClose={() => setTagTarget(null)}
         />
-      `}
+      )}
 
-      ${settingsOpen &&
-      html`
-        <${SettingsModal}
-          initialTableId=${activeTableId}
-          onPreviewGrid=${(nextGrid) => {
+      {settingsOpen &&
+      (
+        <SettingsModal
+          initialTableId={activeTableId}
+          onPreviewGrid={(nextGrid) => {
             setActiveGridConfig(nextGrid);
             applyGridAppearance(nextGrid);
           }}
-          onConfigMetaUpdated=${() => undefined}
-          onCommitted=${handleSettingsCommitted}
-          onClosedWithoutSave=${handleSettingsDiscarded}
+          onConfigMetaUpdated={() => undefined}
+          onCommitted={handleSettingsCommitted}
+          onClosedWithoutSave={handleSettingsDiscarded}
         />
-      `}
+      )}
 
-      ${contextMenu &&
-      html`
-        <${ContextMenu}
-          x=${contextMenu.x}
-          y=${contextMenu.y}
-          entries=${contextMenu.entries}
-          onClose=${() => setContextMenu(null)}
+      {contextMenu &&
+      (
+        <ContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          entries={contextMenu.entries}
+          onClose={() => setContextMenu(null)}
         />
-      `}
+      )}
 
-      ${dialog &&
-      html`
-        <${ConfirmDialog}
-          key=${dialog.id}
-          title=${dialog.title}
-          message=${dialog.message}
-          actions=${dialog.actions}
-          onAction=${closeDialog}
-          onCancel=${() => closeDialog("cancel")}
+      {dialog &&
+      (
+        <ConfirmDialog
+          key={dialog.id}
+          title={dialog.title}
+          message={dialog.message}
+          actions={dialog.actions}
+          onAction={closeDialog}
+          onCancel={() => closeDialog("cancel")}
         />
-      `}
+      )}
 
-      ${inputDialog &&
-      html`
-        <${InputDialog}
-          title=${inputDialog.title}
-          initialValue=${inputDialog.initialValue}
-          placeholder=${inputDialog.placeholder}
-          onConfirm=${inputDialog.onConfirm}
-          onCancel=${() => setInputDialog(null)}
+      {inputDialog &&
+      (
+        <InputDialog
+          title={inputDialog.title}
+          initialValue={inputDialog.initialValue}
+          placeholder={inputDialog.placeholder}
+          onConfirm={inputDialog.onConfirm}
+          onCancel={() => setInputDialog(null)}
         />
-      `}
+      )}
 
-      <${ToastHost} apiRef=${toastApiRef} />
+      <ToastHost apiRef={toastApiRef} />
     </div>
-  `;
+  );
 }

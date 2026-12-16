@@ -1,10 +1,48 @@
-import { html, useEffect, useLayoutEffect, useRef, useState } from "../lib/html.js";
-import { X } from "../lib/icons.js";
-import { errorMessage } from "../lib/api.js";
-import { useModalStack } from "../lib/modalStack.js";
+import type { JSX } from "preact";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { X } from "lucide-preact";
+import { errorMessage } from "../lib/api";
+import { useModalStack } from "../lib/modalStack";
 
-export function ConfirmDialog({ title, message, actions, onAction, onCancel }) {
-  const primaryRef = useRef(null);
+
+export interface DialogAction {
+  id: string;
+  label: string;
+  variant?: "primary" | "danger" | "default";
+}
+
+export interface ConfirmDialogProps {
+  title: string;
+  message: string;
+  actions: DialogAction[];
+  onAction: (id: string) => void;
+  onCancel: () => void;
+}
+
+export interface InputDialogProps {
+  title: string;
+  label?: string;
+  initialValue?: string;
+  placeholder?: string;
+  confirmLabel?: string;
+  onConfirm: (value: string) => Promise<string | null | void> | string | null | void;
+  onCancel: () => void;
+}
+
+export type ContextMenuEntry =
+  | { id: string; type: "separator" }
+  | { id: string; type: "label"; text: string }
+  | { id: string; type?: "item"; label: string; danger?: boolean; disabled?: boolean; onSelect: () => void };
+
+export interface ContextMenuProps {
+  x: number;
+  y: number;
+  entries: ContextMenuEntry[];
+  onClose: () => void;
+}
+
+export function ConfirmDialog({ title, message, actions, onAction, onCancel }: ConfirmDialogProps) {
+  const primaryRef = useRef<HTMLButtonElement>(null);
   const primaryId = (actions.find((a) => a.variant === "primary") ?? actions.find((a) => a.variant === "danger") ?? actions[actions.length - 1])?.id;
 
   useModalStack({
@@ -15,7 +53,7 @@ export function ConfirmDialog({ title, message, actions, onAction, onCancel }) {
   });
 
   useEffect(() => {
-    const prev = document.activeElement;
+    const prev = document.activeElement as HTMLElement | null;
     primaryRef.current?.focus();
     return () => {
       if (prev && typeof prev.focus === "function" && document.contains(prev)) {
@@ -24,52 +62,52 @@ export function ConfirmDialog({ title, message, actions, onAction, onCancel }) {
     };
   }, []);
 
-  return html`
-    <div class="modal-backdrop high" onMouseDown=${onCancel}>
+  return (
+    <div class="modal-backdrop high" onMouseDown={onCancel}>
       <div
         class="modal"
-        onMouseDown=${(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
       >
         <div class="modal-header">
-          <h3 class="modal-title">${title}</h3>
+          <h3 class="modal-title">{title}</h3>
           <button
             type="button"
             class="btn btn-ghost btn-icon"
-            onClick=${onCancel}
+            onClick={onCancel}
             aria-label="关闭"
           >
-            <${X} size=${15} />
+            <X size={15} />
           </button>
         </div>
         <div class="modal-body">
-          <p class="dialog-message">${message}</p>
+          <p class="dialog-message">{message}</p>
         </div>
         <div class="modal-footer">
-          ${actions.map(
-            (act) => html`
+          {actions.map(
+            (act) => (
               <button
-                key=${act.id}
-                ref=${act.id === primaryId ? primaryRef : undefined}
+                key={act.id}
+                ref={act.id === primaryId ? primaryRef : undefined}
                 type="button"
-                class=${`btn ${
+                class={`btn ${
                   act.variant === "primary"
                     ? "btn-primary"
                     : act.variant === "danger"
                       ? "btn-danger"
                       : ""
                 }`}
-                onClick=${() => onAction(act.id)}
+                onClick={() => onAction(act.id)}
               >
-                ${act.label}
+                {act.label}
               </button>
-            `,
+            ),
           )}
         </div>
       </div>
     </div>
-  `;
+  );
 }
 
 export function InputDialog({
@@ -80,12 +118,12 @@ export function InputDialog({
   confirmLabel = "确定",
   onConfirm,
   onCancel,
-}) {
+}: InputDialogProps) {
   const [value, setValue] = useState(initialValue);
-  const [error, setError] = useState(null);
+  const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
-  const inputRef = useRef(null);
+  const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -94,7 +132,7 @@ export function InputDialog({
 
   useModalStack({ close: onCancel });
 
-  const handleSubmit = async (e) => {
+  const handleSubmit = async (e: JSX.TargetedEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (busyRef.current) return;
     busyRef.current = true;
@@ -113,54 +151,54 @@ export function InputDialog({
     }
   };
 
-  return html`
-    <div class="modal-backdrop high" onMouseDown=${onCancel}>
+  return (
+    <div class="modal-backdrop high" onMouseDown={onCancel}>
       <form
         class="modal"
-        onMouseDown=${(e) => e.stopPropagation()}
-        onSubmit=${handleSubmit}
+        onMouseDown={(e) => e.stopPropagation()}
+        onSubmit={handleSubmit}
         role="dialog"
         aria-modal="true"
       >
         <div class="modal-header">
-          <h3 class="modal-title">${title}</h3>
+          <h3 class="modal-title">{title}</h3>
           <button
             type="button"
             class="btn btn-ghost btn-icon"
-            onClick=${onCancel}
+            onClick={onCancel}
             aria-label="关闭"
           >
-            <${X} size=${15} />
+            <X size={15} />
           </button>
         </div>
         <div class="modal-body">
           <div class="form-field">
-            ${label && html`<label class="form-label">${label}</label>`}
+            {label && (<label class="form-label">{label}</label>)}
             <input
-              ref=${inputRef}
+              ref={inputRef}
               class="input"
-              value=${value}
-              placeholder=${placeholder}
-              onInput=${(e) => setValue(e.currentTarget.value)}
+              value={value}
+              placeholder={placeholder}
+              onInput={(e) => setValue(e.currentTarget.value)}
             />
           </div>
-          ${error && html`<div class="form-error">${error}</div>`}
+          {error && (<div class="form-error">{error}</div>)}
         </div>
         <div class="modal-footer">
-          <button type="button" class="btn" onClick=${onCancel} disabled=${busy}>
+          <button type="button" class="btn" onClick={onCancel} disabled={busy}>
             取消
           </button>
-          <button type="submit" class="btn btn-primary" disabled=${busy}>
-            ${confirmLabel}
+          <button type="submit" class="btn btn-primary" disabled={busy}>
+            {confirmLabel}
           </button>
         </div>
       </form>
     </div>
-  `;
+  );
 }
 
-export function ContextMenu({ x, y, entries, onClose }) {
-  const menuRef = useRef(null);
+export function ContextMenu({ x, y, entries, onClose }: ContextMenuProps) {
+  const menuRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: x, top: y });
 
   useLayoutEffect(() => {
@@ -179,8 +217,8 @@ export function ContextMenu({ x, y, entries, onClose }) {
 
   useEffect(() => {
     const close = () => onCloseRef.current();
-    const onDown = (e) => {
-      if (menuRef.current && !menuRef.current.contains(e.target)) close();
+    const onDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) close();
     };
     window.addEventListener("mousedown", onDown, true);
     window.addEventListener("scroll", close, true);
@@ -192,39 +230,39 @@ export function ContextMenu({ x, y, entries, onClose }) {
     };
   }, []);
 
-  return html`
+  return (
     <div
-      ref=${menuRef}
+      ref={menuRef}
       class="context-menu"
-      style=${{ left: pos.left, top: pos.top }}
-      onContextMenu=${(e) => e.preventDefault()}
+      style={{ left: pos.left, top: pos.top }}
+      onContextMenu={(e) => e.preventDefault()}
     >
-      ${entries.map((entry) => {
+      {entries.map((entry) => {
         if (entry.type === "separator") {
-          return html`<div key=${entry.id} class="context-menu-sep" />`;
+          return (<div key={entry.id} class="context-menu-sep" />);
         }
         if (entry.type === "label") {
-          return html`
-            <div key=${entry.id} class="context-menu-label" title=${entry.text}>
-              ${entry.text}
+          return (
+            <div key={entry.id} class="context-menu-label" title={entry.text}>
+              {entry.text}
             </div>
-          `;
+          );
         }
-        return html`
+        return (
           <button
-            key=${entry.id}
+            key={entry.id}
             type="button"
-            class=${`context-menu-item ${entry.danger ? "danger" : ""}`}
-            disabled=${entry.disabled}
-            onClick=${() => {
+            class={`context-menu-item ${entry.danger ? "danger" : ""}`}
+            disabled={entry.disabled}
+            onClick={() => {
               onClose();
               entry.onSelect();
             }}
           >
-            <span>${entry.label}</span>
+            <span>{entry.label}</span>
           </button>
-        `;
+        );
       })}
     </div>
-  `;
+  );
 }

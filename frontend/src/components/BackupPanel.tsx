@@ -1,5 +1,9 @@
-import { html, useCallback, useEffect, useRef, useState } from "../lib/html.js";
-import { listen, openDialog } from "../lib/tauri.js";
+import type { JSX } from "preact";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import type { UnlistenFn } from "@tauri-apps/api/event";
+import type { AppConfig, BackupConfig, LocalBackupInfo, RemoteBackupInfo, TableMeta, TransferProgress, WebDavConfig } from "../lib/types";
+import { listen } from "@tauri-apps/api/event";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   Download,
   FolderOpen,
@@ -7,8 +11,23 @@ import {
   RotateCcw,
   Trash2,
   Upload,
-} from "../lib/icons.js";
-import { api, errorMessage, formatBytes } from "../lib/api.js";
+} from "lucide-preact";
+import { api, errorMessage, formatBytes } from "../lib/api";
+
+export interface BackupPanelProps {
+  config: AppConfig;
+  hasUnsavedSettings: boolean;
+  onConfigSaved: (config: AppConfig) => void;
+  onCsvImported: (table: TableMeta) => Promise<void> | void;
+  onConfirm: (title: string, message: string, confirmLabel?: string, danger?: boolean) => Promise<boolean>;
+  onAlert: (title: string, message: string) => Promise<void>;
+  onBusyChange?: (busy: boolean) => void;
+}
+
+interface StatusBanner {
+  kind: "ok" | "err" | "info";
+  text: string;
+}
 
 export function BackupPanel({
   config,
@@ -18,17 +37,17 @@ export function BackupPanel({
   onConfirm,
   onAlert,
   onBusyChange,
-}) {
+}: BackupPanelProps) {
   const [webdav, setWebdav] = useState(config.webdav);
   const [backup, setBackup] = useState(config.backup);
   const [keepCountText, setKeepCountText] = useState(String(config.backup.keep_count ?? 0));
-  const [localList, setLocalList] = useState([]);
-  const [remoteList, setRemoteList] = useState([]);
+  const [localList, setLocalList] = useState<LocalBackupInfo[]>([]);
+  const [remoteList, setRemoteList] = useState<RemoteBackupInfo[]>([]);
   const [busy, setBusy] = useState(false);
   const [transferring, setTransferring] = useState(false);
-  const [progress, setProgress] = useState(null);
-  const [status, setStatus] = useState(null);
-  const activeOpRef = useRef(null);
+  const [progress, setProgress] = useState<TransferProgress | null>(null);
+  const [status, setStatus] = useState<StatusBanner | null>(null);
+  const activeOpRef = useRef<string | null>(null);
   const onBusyChangeRef = useRef(onBusyChange);
   onBusyChangeRef.current = onBusyChange;
 
@@ -68,8 +87,8 @@ export function BackupPanel({
 
   useEffect(() => {
     let disposed = false;
-    let unlisten = null;
-    void listen("webdav-progress", (event) => {
+    let unlisten: UnlistenFn | null = null;
+    void listen<TransferProgress>("webdav-progress", (event) => {
       const payload = event.payload;
       if (!activeOpRef.current || payload?.op !== activeOpRef.current) return;
       setProgress(payload);
@@ -88,7 +107,7 @@ export function BackupPanel({
     };
   }, []);
 
-  const saveConfigPair = async (nextWebdav, nextBackup, silent = false) => {
+  const saveConfigPair = async (nextWebdav: WebDavConfig, nextBackup: BackupConfig, silent = false) => {
     try {
       const saved = await api.saveBackupWebDavConfig(nextWebdav, nextBackup);
       onConfigSaved(saved);
@@ -161,7 +180,7 @@ export function BackupPanel({
     }
   };
 
-  const handleDeleteLocal = async (fileName) => {
+  const handleDeleteLocal = async (fileName: string) => {
     const ok = await onConfirm("删除备份", `确定删除本地备份「${fileName}」？`, "删除", true);
     if (!ok) return;
     try {
@@ -172,7 +191,7 @@ export function BackupPanel({
     }
   };
 
-  const handleRestoreLocal = async (fileName) => {
+  const handleRestoreLocal = async (fileName: string) => {
     const extra = hasUnsavedSettings ? "\n当前未保存的设置改动将会丢失。" : "";
     const ok = await onConfirm(
       "恢复备份",
@@ -244,7 +263,7 @@ export function BackupPanel({
     }
   };
 
-  const handleWebDavRestore = async (remoteName) => {
+  const handleWebDavRestore = async (remoteName: string) => {
     const extra = hasUnsavedSettings ? "\n当前未保存的设置改动将会丢失。" : "";
     const ok = await onConfirm(
       "从 WebDAV 恢复",
@@ -266,7 +285,7 @@ export function BackupPanel({
     }
   };
 
-  const updateWebDavField = (field) => (e) => {
+  const updateWebDavField = (field: keyof WebDavConfig) => (e: JSX.TargetedEvent<HTMLInputElement>) => {
     const value = e.currentTarget.value;
     setWebdav((prev) => ({ ...prev, [field]: value }));
   };
@@ -277,7 +296,7 @@ export function BackupPanel({
       ? Math.min(100, Math.round((progress.transferred / progress.total) * 100))
       : null;
 
-  return html`
+  return (
     <div>
       <section class="panel-section">
         <div class="panel-section-head">
@@ -286,19 +305,19 @@ export function BackupPanel({
             <button
               type="button"
               class="btn btn-sm"
-              disabled=${disabled}
-              onClick=${() => void handleImportCsv()}
+              disabled={disabled}
+              onClick={() => void handleImportCsv()}
             >
-              <${Upload} size=${13} />
+              <Upload size={13} />
               导入 CSV
             </button>
             <button
               type="button"
               class="btn btn-sm"
-              disabled=${disabled}
-              onClick=${() => void handleExportAllCsv()}
+              disabled={disabled}
+              onClick={() => void handleExportAllCsv()}
             >
-              <${Download} size=${13} />
+              <Download size={13} />
               导出全部
             </button>
           </div>
@@ -311,17 +330,17 @@ export function BackupPanel({
           <div class="toolbar-group">
             <label
               class="form-label"
-              style=${{ display: "inline-flex", alignItems: "center", gap: 6 }}
+              style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
             >
               保留份数（立即生效）
               <input
                 type="number"
-                min=${0}
-                max=${999}
+                min={0}
+                max={999}
                 class="prio-input"
-                style=${{ width: 58 }}
-                value=${keepCountText}
-                onInput=${(e) => {
+                style={{ width: 58 }}
+                value={keepCountText}
+                onInput={(e) => {
                   const raw = e.currentTarget.value;
                   setKeepCountText(raw);
                   const parsed = Number.parseInt(raw, 10);
@@ -329,43 +348,43 @@ export function BackupPanel({
                     setBackup({ keep_count: Math.min(999, Math.max(0, parsed)) });
                   }
                 }}
-                onBlur=${() => void handleSaveKeepCount()}
+                onBlur={() => void handleSaveKeepCount()}
               />
             </label>
             <button
               type="button"
               class="btn btn-sm"
-              disabled=${disabled}
-              onClick=${() => void handleTriggerLocalBackup()}
+              disabled={disabled}
+              onClick={() => void handleTriggerLocalBackup()}
             >
               立即备份
             </button>
             <button
               type="button"
               class="btn btn-sm"
-              disabled=${disabled}
-              onClick=${() =>
+              disabled={disabled}
+              onClick={() =>
                 void api.openBackupDir().catch((e) => onAlert("打开目录失败", errorMessage(e)))}
             >
-              <${FolderOpen} size=${13} />
+              <FolderOpen size={13} />
               打开目录
             </button>
             <button
               type="button"
               class="btn btn-sm btn-icon"
               title="刷新"
-              disabled=${disabled}
-              onClick=${() => void refreshLocal()}
+              disabled={disabled}
+              onClick={() => void refreshLocal()}
             >
-              <${RefreshCw} size=${13} />
+              <RefreshCw size={13} />
             </button>
           </div>
         </div>
 
         <div class="backup-list-wrap">
-          ${localList.length === 0
-            ? html`<div class="backup-empty">暂无本地备份</div>`
-            : html`
+          {localList.length === 0
+            ? (<div class="backup-empty">暂无本地备份</div>)
+            : (
                 <table class="config-table">
                   <thead>
                     <tr>
@@ -376,40 +395,40 @@ export function BackupPanel({
                     </tr>
                   </thead>
                   <tbody>
-                    ${localList.map(
-                      (item) => html`
-                        <tr key=${item.file_name}>
-                          <td class="left">${item.file_name}</td>
-                          <td>${formatBytes(item.size_bytes)}</td>
-                          <td>${item.modified_at}</td>
+                    {localList.map(
+                      (item) => (
+                        <tr key={item.file_name}>
+                          <td class="left">{item.file_name}</td>
+                          <td>{formatBytes(item.size_bytes)}</td>
+                          <td>{item.modified_at}</td>
                           <td>
-                            <div class="toolbar-group" style=${{ justifyContent: "center" }}>
+                            <div class="toolbar-group" style={{ justifyContent: "center" }}>
                               <button
                                 type="button"
                                 class="btn btn-sm"
-                                disabled=${disabled}
-                                onClick=${() => void handleRestoreLocal(item.file_name)}
+                                disabled={disabled}
+                                onClick={() => void handleRestoreLocal(item.file_name)}
                               >
-                                <${RotateCcw} size=${12} />
+                                <RotateCcw size={12} />
                                 恢复
                               </button>
                               <button
                                 type="button"
                                 class="btn btn-sm btn-danger-ghost btn-icon"
                                 title="删除"
-                                disabled=${disabled}
-                                onClick=${() => void handleDeleteLocal(item.file_name)}
+                                disabled={disabled}
+                                onClick={() => void handleDeleteLocal(item.file_name)}
                               >
-                                <${Trash2} size=${12} />
+                                <Trash2 size={12} />
                               </button>
                             </div>
                           </td>
                         </tr>
-                      `,
+                      ),
                     )}
                   </tbody>
                 </table>
-              `}
+              )}
         </div>
       </section>
 
@@ -419,8 +438,8 @@ export function BackupPanel({
           <button
             type="button"
             class="btn btn-sm"
-            disabled=${disabled}
-            onClick=${() => void saveConfigPair(webdav, backup, false)}
+            disabled={disabled}
+            onClick={() => void saveConfigPair(webdav, backup, false)}
           >
             保存配置（立即生效）
           </button>
@@ -430,9 +449,9 @@ export function BackupPanel({
           <label class="form-label">服务器地址</label>
           <input
             class="input input-sm"
-            value=${webdav.url}
+            value={webdav.url}
             placeholder="https://example.com/dav/"
-            onInput=${updateWebDavField("url")}
+            onInput={updateWebDavField("url")}
           />
         </div>
         <div class="form-grid-2">
@@ -440,8 +459,8 @@ export function BackupPanel({
             <label class="form-label">用户名</label>
             <input
               class="input input-sm"
-              value=${webdav.user}
-              onInput=${updateWebDavField("user")}
+              value={webdav.user}
+              onInput={updateWebDavField("user")}
             />
           </div>
           <div class="form-field">
@@ -449,92 +468,92 @@ export function BackupPanel({
             <input
               type="password"
               class="input input-sm"
-              value=${webdav.password}
-              onInput=${updateWebDavField("password")}
+              value={webdav.password}
+              onInput={updateWebDavField("password")}
             />
           </div>
           <div class="form-field">
             <label class="form-label">远端目录</label>
             <input
               class="input input-sm"
-              value=${webdav.directory}
-              onInput=${updateWebDavField("directory")}
+              value={webdav.directory}
+              onInput={updateWebDavField("directory")}
             />
           </div>
           <div class="form-field">
             <label class="form-label">文件名前缀</label>
             <input
               class="input input-sm"
-              value=${webdav.file_name_prefix}
+              value={webdav.file_name_prefix}
               placeholder="DataManager"
-              onInput=${updateWebDavField("file_name_prefix")}
+              onInput={updateWebDavField("file_name_prefix")}
             />
           </div>
         </div>
 
-        <div class="toolbar-group" style=${{ marginTop: 10 }}>
+        <div class="toolbar-group" style={{ marginTop: 10 }}>
           <button
             type="button"
             class="btn btn-sm"
-            disabled=${disabled}
-            onClick=${() => void handleWebDavTest()}
+            disabled={disabled}
+            onClick={() => void handleWebDavTest()}
           >
             测试连接
           </button>
           <button
             type="button"
             class="btn btn-sm"
-            disabled=${disabled}
-            onClick=${() => void handleWebDavList()}
+            disabled={disabled}
+            onClick={() => void handleWebDavList()}
           >
-            <${RefreshCw} size=${12} />
+            <RefreshCw size={12} />
             刷新列表
           </button>
           <button
             type="button"
             class="btn btn-sm btn-primary"
-            disabled=${disabled}
-            onClick=${() => void handleWebDavUpload()}
+            disabled={disabled}
+            onClick={() => void handleWebDavUpload()}
           >
-            <${Upload} size=${12} />
+            <Upload size={12} />
             上传备份
           </button>
         </div>
 
-        ${transferring &&
+        {transferring &&
         progress &&
-        html`
+        (
           <div class="progress-box">
             <div class="progress-row">
               <span>
-                ${progress.op === "upload" ? "上传中" : "下载中"}
-                ${progress.file_name ? ` · ${progress.file_name}` : ""}
+                {progress.op === "upload" ? "上传中" : "下载中"}
+                {progress.file_name ? ` · ${progress.file_name}` : ""}
               </span>
               <div class="toolbar-group">
                 <span>
-                  ${formatBytes(progress.transferred)}
-                  ${progress.total ? ` / ${formatBytes(progress.total)}` : ""}
-                  ${pct !== null ? ` (${pct}%)` : ""}
+                  {formatBytes(progress.transferred)}
+                  {progress.total ? ` / ${formatBytes(progress.total)}` : ""}
+                  {pct !== null ? ` (${pct}%)` : ""}
                 </span>
                 <button
                   type="button"
                   class="btn btn-sm"
-                  onClick=${() => void api.cancelWebDav()}
+                  onClick={() => void api.cancelWebDav()}
                 >
                   取消
                 </button>
               </div>
             </div>
             <div class="progress-track">
-              <div class="progress-fill" style=${{ width: `${pct ?? 35}%` }} />
+              <div class="progress-fill" style={{ width: `${pct ?? 35}%` }} />
             </div>
           </div>
-        `}
+        )}
 
         <div class="backup-list-wrap">
-          ${remoteList.length === 0
-            ? html`<div class="backup-empty">暂无远端列表</div>`
-            : html`
+          {remoteList.length === 0
+            ? (<div class="backup-empty">暂无远端列表</div>)
+            : (
                 <table class="config-table">
                   <thead>
                     <tr>
@@ -545,33 +564,33 @@ export function BackupPanel({
                     </tr>
                   </thead>
                   <tbody>
-                    ${remoteList.map(
-                      (item) => html`
-                        <tr key=${item.name}>
-                          <td class="left">${item.name}</td>
-                          <td>${formatBytes(item.size_bytes)}</td>
-                          <td>${item.modified_at}</td>
+                    {remoteList.map(
+                      (item) => (
+                        <tr key={item.name}>
+                          <td class="left">{item.name}</td>
+                          <td>{formatBytes(item.size_bytes)}</td>
+                          <td>{item.modified_at}</td>
                           <td>
                             <button
                               type="button"
                               class="btn btn-sm"
-                              disabled=${disabled}
-                              onClick=${() => void handleWebDavRestore(item.name)}
+                              disabled={disabled}
+                              onClick={() => void handleWebDavRestore(item.name)}
                             >
-                              <${RotateCcw} size=${12} />
+                              <RotateCcw size={12} />
                               恢复
                             </button>
                           </td>
                         </tr>
-                      `,
+                      ),
                     )}
                   </tbody>
                 </table>
-              `}
+              )}
         </div>
       </section>
 
-      ${status && html`<div class=${`inline-status ${status.kind}`}>${status.text}</div>`}
+      {status && (<div class={`inline-status ${status.kind}`}>{status.text}</div>)}
     </div>
-  `;
+  );
 }

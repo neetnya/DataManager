@@ -1,16 +1,130 @@
-import {
-  Fragment,
-  html,
-  useCallback,
-  useEffect,
-  useImperativeHandle,
-  useMemo,
-  useRef,
-  useState,
-} from "../lib/html.js";
-import { readClipboardText, writeClipboardText } from "../lib/tauri.js";
-import { ChevronDown, ExternalLink, X } from "../lib/icons.js";
-import { columnDisplayName, splitGroupValues } from "../lib/api.js";
+import { Fragment, type JSX, type RefObject } from "preact";
+import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "preact/hooks";
+import { readText as readClipboardText, writeText as writeClipboardText } from "@tauri-apps/plugin-clipboard-manager";
+import { ChevronDown, ExternalLink, X } from "lucide-preact";
+import { columnDisplayName, splitGroupValues } from "../lib/api";
+import type {
+  CellPatch,
+  ColumnMeta,
+  ColumnWidthUpdate,
+  DataRow,
+  GroupTagLink,
+  RowTagLink,
+  Tag,
+} from "../lib/types";
+
+export interface FocusedCell {
+  rowId: number;
+  colIndex: number;
+}
+
+export interface DataGridHandle {
+  scrollToRowId: (rid: number) => void;
+  focus: () => void;
+  startEditingFocused: () => void;
+  copySelection: () => void;
+  getSelectedUrls: (fallbackRowId?: number, fallbackColIndex?: number) => string[];
+  focusFilter: (colIndex?: number) => void;
+}
+
+export interface DataGridProps {
+  apiRef: RefObject<DataGridHandle | null>;
+  tableId: number | null;
+  columns: ColumnMeta[];
+  rows: DataRow[];
+  rowHeight: number;
+  showLines: boolean;
+  groupSeparator: string;
+  columnFilters: Record<string, string>;
+  emptyColumns: number[];
+  quickFilterColumnId: number | null;
+  quickFilterText: string;
+  groupCandidates: Record<string, string[]>;
+  tags: Tag[];
+  rowTags: RowTagLink[];
+  groupTags: GroupTagLink[];
+  focusedCell: FocusedCell | null;
+  selectedRowIds: Set<number>;
+  onSelectionChange: (focused: FocusedCell | null, selected: Set<number>) => void;
+  onColumnFilterChange: (colId: number, value: string, immediate: boolean) => void;
+  onToggleEmptyColumn: (colId: number) => void;
+  onCommitCellEdit: (patches: CellPatch[]) => Promise<void> | void;
+  onDeleteSelected: () => void;
+  onOpenUrl: (url: string) => void;
+  onSaveColumnWidths: (widths: ColumnWidthUpdate[]) => Promise<void> | void;
+  onCellContextMenu: (
+    e: JSX.TargetedMouseEvent<HTMLDivElement>,
+    row: DataRow,
+    colIndex: number,
+    col: ColumnMeta,
+  ) => void;
+  onEditRow?: () => void;
+  onAlert?: (title: string, message: string) => void;
+}
+
+interface EditingState {
+  rowId: number;
+  colIndex: number;
+  columnId: number;
+  isGroup: boolean;
+  initialValue: string;
+  draft: string;
+}
+
+interface EditComboRect {
+  left: number;
+  top: number;
+  width: number;
+  maxHeight: number;
+}
+
+interface CellRange {
+  anchorRowId: number;
+  anchorCol: number;
+  focusRowId: number;
+  focusCol: number;
+  mode: "cells" | "rows";
+}
+
+interface NormalizedRange {
+  r1: number;
+  r2: number;
+  c1: number;
+  c2: number;
+  mode: "cells" | "rows";
+}
+
+interface OpenComboState {
+  columnId: number;
+  left: number;
+  top: number;
+  width: number;
+  maxHeight: number;
+  showAll: boolean;
+}
+
+interface DragSelectState {
+  anchorRowId: number;
+  anchorCol: number;
+  lastRow: number;
+  lastCol: number;
+  lastSet: Set<number> | null;
+  lastSetKey: string;
+}
+
+interface LatestGridState {
+  columns: ColumnMeta[];
+  rows: DataRow[];
+  rowIndexMap: Map<number, number>;
+  focusedCell: FocusedCell | null;
+  normalizedRange: NormalizedRange | null;
+  selectedRowIds: Set<number>;
+  copySelection: () => Promise<void>;
+  scrollToIndex: (idx: number, opts?: { align?: "auto" | "center" }) => void;
+  startEdit: (row: DataRow, colIndex: number) => void;
+  colWidths: number[];
+  safeRowHeight: number;
+}
 
 const ROW_NUM_WIDTH = 48;
 const MIN_COL_WIDTH = 76;
@@ -18,7 +132,7 @@ const HEADER_HEIGHT = 36;
 const OVERSCAN = 14;
 
 // 读取失败返回 null；读取成功但为空返回 ""
-async function readClipboardSafe() {
+async function readClipboardSafe(): Promise<string | null> {
   try {
     return (await readClipboardText()) ?? "";
   } catch {
@@ -33,7 +147,7 @@ async function readClipboardSafe() {
   }
 }
 
-async function writeClipboardSafe(text) {
+async function writeClipboardSafe(text: string): Promise<void> {
   try {
     await writeClipboardText(text);
   } catch (err) {
@@ -46,7 +160,7 @@ async function writeClipboardSafe(text) {
 }
 
 // 含制表符/换行/引号的单元格以 CSV 风格加引号
-function formatClipboardCell(value) {
+function formatClipboardCell(value: string | undefined): string {
   const s = value ?? "";
   if (/[\t\r\n"]/.test(s)) {
     return `"${s.replace(/"/g, '""')}"`;
@@ -55,12 +169,12 @@ function formatClipboardCell(value) {
 }
 
 // 解析 TSV（支持 CSV 风格引号包裹的多行单元格）
-function parseClipboardMatrix(raw) {
+function parseClipboardMatrix(raw: string): string[][] {
   if (raw.length === 0) {
     return [[""]];
   }
-  const rows = [];
-  let row = [];
+  const rows: string[][] = [];
+  let row: string[] = [];
   let cell = "";
   let i = 0;
   const n = raw.length;
@@ -118,19 +232,19 @@ function parseClipboardMatrix(raw) {
   return rows.length > 0 ? rows : [[""]];
 }
 
-const groupSplitCache = new Map();
-function splitGroupValuesCached(val, sep) {
+const groupSplitCache = new Map<string, string[]>();
+function splitGroupValuesCached(val: string, sep: string | undefined): string[] {
   const key = `${sep ?? ""}\u0001${val}`;
   let parts = groupSplitCache.get(key);
   if (!parts) {
-    parts = splitGroupValues(val, sep);
+    parts = splitGroupValues(val, sep ?? "");
     if (groupSplitCache.size > 5000) groupSplitCache.clear();
     groupSplitCache.set(key, parts);
   }
   return parts;
 }
 
-function computePixelWidths(columns, availableWidth) {
+function computePixelWidths(columns: ColumnMeta[], availableWidth: number): number[] {
   const n = columns.length;
   if (n === 0) return [];
   const avail = Math.floor(Math.max(0, availableWidth));
@@ -141,7 +255,7 @@ function computePixelWidths(columns, availableWidth) {
 
   const positives = columns
     .map((c) => c.width_ratio)
-    .filter((r) => typeof r === "number" && Number.isFinite(r) && r > 0);
+    .filter((r): r is number => typeof r === "number" && Number.isFinite(r) && r > 0);
   const fallbackWeight =
     positives.length > 0 ? positives.reduce((a, b) => a + b, 0) / positives.length : 1;
   const weights = columns.map((c) =>
@@ -152,8 +266,8 @@ function computePixelWidths(columns, availableWidth) {
 
   // 对齐 WPF DataGrid Star 列语义：在满足每列 >= MIN_COL_WIDTH 的前提下，
   // 精确将可用宽度分配到整数像素，确保总宽严格等于视口宽度、不产生多余横向滚动条。
-  const widths = new Array(n).fill(0);
-  const frozen = new Array(n).fill(false);
+  const widths: number[] = new Array<number>(n).fill(0);
+  const frozen: boolean[] = new Array<boolean>(n).fill(false);
   let remaining = avail;
 
   while (true) {
@@ -180,7 +294,7 @@ function computePixelWidths(columns, availableWidth) {
       }
     }
     if (!clampedAny) {
-      const fracs = [];
+      const fracs: { idx: number; frac: number }[] = [];
       let used = 0;
       for (let i = 0; i < n; i += 1) {
         if (frozen[i]) continue;
@@ -201,7 +315,7 @@ function computePixelWidths(columns, availableWidth) {
   return widths;
 }
 
-function isImeComposing(e) {
+function isImeComposing(e: KeyboardEvent | JSX.TargetedKeyboardEvent<HTMLElement>): boolean {
   return Boolean(e.isComposing || e.keyCode === 229);
 }
 
@@ -233,28 +347,28 @@ export function DataGrid({
   onCellContextMenu,
   onEditRow,
   onAlert,
-}) {
-  const scrollRef = useRef(null);
-  const editorRef = useRef(null);
-  const comboRef = useRef(null);
-  const filterInputRefs = useRef(new Map());
-  const anchorRowIdRef = useRef(null);
-  const anchorColRef = useRef(0);
-  const dragSelectRef = useRef(null);
-  const editComboRef = useRef(null);
-  const editCommittedRef = useRef(false);
-  const resizeCleanupRef = useRef(null);
-  const latestRef = useRef({});
-  const editingRef = useRef(null);
-  const scrollRafRef = useRef(0);
-  const widthsTokenRef = useRef(0);
-  const dragApplyRef = useRef(null);
+}: DataGridProps) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const editorRef = useRef<HTMLInputElement | null>(null);
+  const comboRef = useRef<HTMLDivElement | null>(null);
+  const filterInputRefs = useRef(new Map<number, HTMLInputElement>());
+  const anchorRowIdRef = useRef<number | null>(null);
+  const anchorColRef = useRef<number>(0);
+  const dragSelectRef = useRef<DragSelectState | null>(null);
+  const editComboRef = useRef<HTMLDivElement | null>(null);
+  const editCommittedRef = useRef<boolean>(false);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const latestRef = useRef<LatestGridState | null>(null);
+  const editingRef = useRef<EditingState | null>(null);
+  const scrollRafRef = useRef<number>(0);
+  const widthsTokenRef = useRef<number>(0);
+  const dragApplyRef = useRef<((rowIdx: number, colIdx: number) => void) | null>(null);
   const onAlertRef = useRef(onAlert);
   onAlertRef.current = onAlert;
 
-  const reportError = useCallback((err, prefix) => {
+  const reportError = useCallback((err: unknown, prefix?: string) => {
     const title = prefix || "操作失败";
-    const detail = String(err?.message ?? err);
+    const detail = err instanceof Error ? err.message : String(err);
     if (typeof onAlertRef.current === "function") {
       try {
         onAlertRef.current(title, detail);
@@ -270,14 +384,14 @@ export function DataGrid({
   const [viewportHeight, setViewportHeight] = useState(600);
   // 仅保存首个可见行索引，滚动时索引不变则不触发重渲染
   const [scrollRow, setScrollRow] = useState(0);
-  const [dragWidths, setDragWidths] = useState(null);
-  const [draggingCol, setDraggingCol] = useState(null);
-  const [editing, setEditing] = useState(null);
-  const [editComboRect, setEditComboRect] = useState(null);
+  const [dragWidths, setDragWidths] = useState<number[] | null>(null);
+  const [draggingCol, setDraggingCol] = useState<number | null>(null);
+  const [editing, setEditing] = useState<EditingState | null>(null);
+  const [editComboRect, setEditComboRect] = useState<EditComboRect | null>(null);
   const [editComboActiveIdx, setEditComboActiveIdx] = useState(-1);
   const [editComboShowAll, setEditComboShowAll] = useState(true);
-  const [cellRange, setCellRange] = useState(null);
-  const [openCombo, setOpenCombo] = useState(null);
+  const [cellRange, setCellRange] = useState<CellRange | null>(null);
+  const [openCombo, setOpenCombo] = useState<OpenComboState | null>(null);
   const [comboActiveIdx, setComboActiveIdx] = useState(0);
 
   const safeRowHeight = Math.min(96, Math.max(20, rowHeight || 30));
@@ -313,7 +427,7 @@ export function DataGrid({
   // 拖拽框选：鼠标释放结束；拖到容器边缘时自动滚动
   useEffect(() => {
     let raf = 0;
-    let pointer = null;
+    let pointer: { x: number; y: number } | null = null;
     const stop = () => {
       dragSelectRef.current = null;
       if (raf) {
@@ -338,7 +452,7 @@ export function DataGrid({
       if (dy !== 0) el.scrollTop += dy;
       if (dx !== 0) el.scrollLeft += dx;
       const L = latestRef.current;
-      if (L.rows && L.rows.length > 0 && L.colWidths && dragApplyRef.current) {
+      if (L && L.rows.length > 0 && L.colWidths && dragApplyRef.current) {
         const h = L.safeRowHeight;
         const rowIdx = Math.max(
           0,
@@ -357,7 +471,7 @@ export function DataGrid({
       }
       if (dy !== 0 || dx !== 0) raf = requestAnimationFrame(tick);
     };
-    const onMove = (e) => {
+    const onMove = (e: MouseEvent) => {
       if (!dragSelectRef.current) return;
       if (!(e.buttons & 1)) {
         stop();
@@ -396,9 +510,9 @@ export function DataGrid({
 
   useEffect(() => {
     if (!openCombo) return;
-    const onDown = (e) => {
-      const target = e.target;
-      if (comboRef.current?.contains(target)) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && comboRef.current?.contains(target)) return;
       if (target?.closest?.(`[data-combo-col="${openCombo.columnId}"]`)) return;
       setOpenCombo(null);
     };
@@ -423,13 +537,13 @@ export function DataGrid({
 
   const emptySet = useMemo(() => new Set(emptyColumns), [emptyColumns]);
   const tagNameMap = useMemo(() => {
-    const m = new Map();
+    const m = new Map<number, string>();
     for (const t of tags) m.set(t.id, t.name);
     return m;
   }, [tags]);
 
   const rowTagNamesMap = useMemo(() => {
-    const m = new Map();
+    const m = new Map<number, string[]>();
     for (const link of rowTags) {
       const name = tagNameMap.get(link.tag_id);
       if (!name) continue;
@@ -441,7 +555,7 @@ export function DataGrid({
   }, [rowTags, tagNameMap]);
 
   const groupTagNamesMap = useMemo(() => {
-    const m = new Map();
+    const m = new Map<string, string[]>();
     for (const link of groupTags) {
       const name = tagNameMap.get(link.tag_id);
       if (!name) continue;
@@ -454,7 +568,7 @@ export function DataGrid({
   }, [groupTags, tagNameMap]);
 
   const rowIndexMap = useMemo(() => {
-    const m = new Map();
+    const m = new Map<number, number>();
     rows.forEach((r, idx) => m.set(r.rid, idx));
     return m;
   }, [rows]);
@@ -471,7 +585,7 @@ export function DataGrid({
   );
 
   const scrollToIndex = useCallback(
-    (idx, { align = "auto" } = {}) => {
+    (idx: number, { align = "auto" }: { align?: "auto" | "center" } = {}) => {
       const el = scrollRef.current;
       if (!el || idx < 0 || idx >= rows.length) return;
       const bodyHeight = Math.max(safeRowHeight, el.clientHeight - HEADER_HEIGHT);
@@ -513,7 +627,7 @@ export function DataGrid({
   }, [cellRange, columns.length, rowIndexMap, rows.length]);
 
   const startEdit = useCallback(
-    (row, colIndex) => {
+    (row: DataRow, colIndex: number) => {
       const col = columns[colIndex];
       if (!col) return;
       editCommittedRef.current = false;
@@ -590,7 +704,7 @@ export function DataGrid({
   }, [editComboActiveIdx, editing?.isGroup]);
 
   const commitEdit = useCallback(
-    async (overrideValue) => {
+    async (overrideValue?: string) => {
       if (!editing || editCommittedRef.current) return;
       editCommittedRef.current = true;
       const current = editing;
@@ -629,11 +743,11 @@ export function DataGrid({
     if (selectedRowIds.size === 0 && !focusedCell) return;
     try {
       if (normalizedRange && normalizedRange.mode === "cells") {
-        const lines = [];
+        const lines: string[] = [];
         for (let r = normalizedRange.r1; r <= normalizedRange.r2; r += 1) {
           const row = rows[r];
           if (!row) continue;
-          const slice = [];
+          const slice: string[] = [];
           for (let c = normalizedRange.c1; c <= normalizedRange.c2; c += 1) {
             slice.push(formatClipboardCell(row.values[c]));
           }
@@ -680,8 +794,9 @@ export function DataGrid({
   useImperativeHandle(
     apiRef,
     () => ({
-      scrollToRowId: (rid) => {
+      scrollToRowId: (rid: number) => {
         const L = latestRef.current;
+        if (!L) return;
         const idx = L.rowIndexMap.get(rid);
         if (idx !== undefined) {
           L.scrollToIndex(idx, { align: "center" });
@@ -692,20 +807,22 @@ export function DataGrid({
       },
       startEditingFocused: () => {
         const L = latestRef.current;
-        if (!L.focusedCell) return;
+        if (!L || !L.focusedCell) return;
         const idx = L.rowIndexMap.get(L.focusedCell.rowId);
         if (idx === undefined) return;
         const row = L.rows[idx];
         if (row) L.startEdit(row, L.focusedCell.colIndex);
       },
       copySelection: () => {
-        void latestRef.current.copySelection();
+        if (latestRef.current) void latestRef.current.copySelection();
       },
-      getSelectedUrls: (fallbackRowId, fallbackColIndex) => {
-        const { columns, rows, rowIndexMap, normalizedRange, selectedRowIds } = latestRef.current;
-        const urls = [];
-        const seen = new Set();
-        const pushUrl = (raw) => {
+      getSelectedUrls: (fallbackRowId?: number, fallbackColIndex?: number) => {
+        const L = latestRef.current;
+        if (!L) return [];
+        const { columns, rows, rowIndexMap, normalizedRange, selectedRowIds } = L;
+        const urls: string[] = [];
+        const seen = new Set<string>();
+        const pushUrl = (raw: string | undefined) => {
           const trimmed = (raw ?? "").trim();
           if (trimmed.length > 0 && !seen.has(trimmed)) {
             seen.add(trimmed);
@@ -737,7 +854,7 @@ export function DataGrid({
           }
           return urls;
         }
-        if (typeof fallbackColIndex === "number" && columns[fallbackColIndex]?.is_url) {
+        if (typeof fallbackRowId === "number" && typeof fallbackColIndex === "number" && columns[fallbackColIndex]?.is_url) {
           const idx = rowIndexMap.get(fallbackRowId);
           if (idx !== undefined) {
             pushUrl(rows[idx].values[fallbackColIndex]);
@@ -745,10 +862,12 @@ export function DataGrid({
         }
         return urls;
       },
-      focusFilter: (colIndex) => {
-        const { columns, focusedCell } = latestRef.current;
+      focusFilter: (colIndex?: number) => {
+        const L = latestRef.current;
+        if (!L) return;
+        const { columns, focusedCell } = L;
         if (columns.length === 0) return;
-        let targetCol = null;
+        let targetCol: ColumnMeta | null = null;
         if (typeof colIndex === "number" && columns[colIndex]) {
           targetCol = columns[colIndex];
         } else if (focusedCell && columns[focusedCell.colIndex]) {
@@ -770,7 +889,7 @@ export function DataGrid({
 
   // 点击行号列：整行选择模式
   const selectRowHeaderWithModifiers = useCallback(
-    (rowId, colIndex, e) => {
+    (rowId: number, colIndex: number, e: JSX.TargetedMouseEvent<HTMLDivElement>) => {
       const nextFocused = { rowId, colIndex };
       if (e.shiftKey && anchorRowIdRef.current !== null) {
         const aIdx = rowIndexMap.get(anchorRowIdRef.current);
@@ -822,7 +941,7 @@ export function DataGrid({
 
   // 点击单元格：单元格级矩形选区模式（支持 Shift 扩选与拖拽框选）
   const selectCellWithModifiers = useCallback(
-    (rowId, colIndex, e) => {
+    (rowId: number, colIndex: number, e: JSX.TargetedMouseEvent<HTMLDivElement>) => {
       const nextFocused = { rowId, colIndex };
       if (e.shiftKey && anchorRowIdRef.current !== null) {
         const aIdx = rowIndexMap.get(anchorRowIdRef.current);
@@ -830,7 +949,7 @@ export function DataGrid({
         if (aIdx !== undefined && bIdx !== undefined) {
           const start = Math.min(aIdx, bIdx);
           const end = Math.max(aIdx, bIdx);
-          const next = new Set();
+          const next = new Set<number>();
           for (let i = start; i <= end; i += 1) {
             next.add(rows[i].rid);
           }
@@ -874,7 +993,7 @@ export function DataGrid({
   );
 
   const handleResizePointerDown = useCallback(
-    (colIndex, e) => {
+    (colIndex: number, e: JSX.TargetedPointerEvent<HTMLDivElement>) => {
       if (e.button !== undefined && e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
@@ -889,7 +1008,7 @@ export function DataGrid({
       setDraggingCol(colIndex);
       setDragWidths(startWidths);
 
-      const onMove = (ev) => {
+      const onMove = (ev: PointerEvent) => {
         if (colIndex >= startWidths.length - 1) return;
         const delta = Math.round(ev.clientX - startX);
         const next = [...startWidths];
@@ -965,11 +1084,11 @@ export function DataGrid({
   );
 
   const handleGridKeyDown = useCallback(
-    async (e) => {
+    async (e: JSX.TargetedKeyboardEvent<HTMLDivElement>) => {
       if (editing) return;
       if (isImeComposing(e)) return;
       if (typeof document !== "undefined" && document.body.classList.contains("modal-open")) return;
-      const target = e.target;
+      const target = e.target as HTMLElement | null;
       if (
         target &&
         (target.tagName === "INPUT" ||
@@ -994,10 +1113,10 @@ export function DataGrid({
         if (!focusedCell && !normalizedRange) return;
         const startRow = normalizedRange
           ? normalizedRange.r1
-          : rowIndexMap.get(focusedCell.rowId);
+          : focusedCell ? rowIndexMap.get(focusedCell.rowId) : undefined;
         const startCol = normalizedRange
           ? normalizedRange.c1
-          : focusedCell.colIndex;
+          : focusedCell ? focusedCell.colIndex : 0;
         if (startRow === undefined) return;
         e.preventDefault();
         try {
@@ -1010,7 +1129,7 @@ export function DataGrid({
             return;
           }
           const matrix = parseClipboardMatrix(raw);
-          const patches = [];
+          const patches: CellPatch[] = [];
           const isSingle = matrix.length === 1 && matrix[0].length === 1;
           const selMulti =
             normalizedRange &&
@@ -1124,7 +1243,7 @@ export function DataGrid({
           const aIdx = rowIndexMap.get(anchorRowIdRef.current) ?? curRow;
           const start = Math.min(aIdx, nextRow);
           const end = Math.max(aIdx, nextRow);
-          const nextSel = new Set();
+          const nextSel = new Set<number>();
           for (let i = start; i <= end; i += 1) nextSel.add(rows[i].rid);
           setCellRange({
             anchorRowId: anchorRowIdRef.current,
@@ -1180,7 +1299,7 @@ export function DataGrid({
       setScrollRow((prev) => (prev === nextFirst ? prev : nextFirst));
       const curEdit = editingRef.current;
       if (curEdit) {
-        const editIdx = latestRef.current.rowIndexMap?.get(curEdit.rowId);
+        const editIdx = latestRef.current?.rowIndexMap?.get(curEdit.rowId);
         const bodyH = Math.max(safeRowHeight, el.clientHeight - HEADER_HEIGHT);
         const nextStart = Math.max(0, nextFirst - OVERSCAN);
         const nextEnd = nextFirst + Math.ceil(bodyH / safeRowHeight) + 1 + OVERSCAN;
@@ -1208,7 +1327,7 @@ export function DataGrid({
     const setKey = `${start}:${end}`;
     let nextSel = drag.lastSet;
     if (drag.lastSetKey !== setKey || !nextSel) {
-      nextSel = new Set();
+      nextSel = new Set<number>();
       for (let i = start; i <= end; i += 1) {
         nextSel.add(rows[i].rid);
       }
@@ -1225,7 +1344,7 @@ export function DataGrid({
     onSelectionChange({ rowId: row.rid, colIndex: colIdx }, nextSel);
   };
 
-  const openComboFor = (colId, anchorEl, showAll) => {
+  const openComboFor = (colId: number, anchorEl: HTMLElement, showAll: boolean) => {
     const rect = anchorEl.getBoundingClientRect();
     const width = Math.min(Math.max(rect.width, 160), Math.max(160, window.innerWidth - 12));
     const maxHeight = Math.max(120, Math.min(260, window.innerHeight - rect.bottom - 12));
@@ -1261,18 +1380,18 @@ export function DataGrid({
     activeEl?.scrollIntoView?.({ block: "nearest" });
   }, [comboActiveIdx, openCombo]);
 
-  const renderedRows = [];
+  const renderedRows: JSX.Element[] = [];
   for (let rowIdx = startIndex; rowIdx <= endIndex; rowIdx += 1) {
     const row = rows[rowIdx];
     const isFullRowSelected =
       selectedRowIds.has(row.rid) && (!normalizedRange || normalizedRange.mode === "rows");
     const rowTagNames = rowTagNamesMap.get(row.rid);
 
-    renderedRows.push(html`
+    renderedRows.push((
       <div
-        key=${row.rid}
-        class=${`grid-row ${isFullRowSelected ? "selected" : ""}`}
-        style=${{
+        key={row.rid}
+        class={`grid-row ${isFullRowSelected ? "selected" : ""}`}
+        style={{
           transform: `translateY(${rowIdx * safeRowHeight}px)`,
           height: safeRowHeight,
           width: totalWidth,
@@ -1280,26 +1399,26 @@ export function DataGrid({
       >
         <div
           class="grid-row-num"
-          title=${rowTagNames && rowTagNames.length > 0
+          title={rowTagNames && rowTagNames.length > 0
             ? `行标签：${rowTagNames.join(" · ")}`
             : undefined}
-          onMouseDown=${(e) => {
+          onMouseDown={(e) => {
             if (e.button !== 0) return;
             scrollRef.current?.focus({ preventScroll: true });
             selectRowHeaderWithModifiers(row.rid, focusedCell?.colIndex ?? 0, e);
           }}
         >
-          ${rowIdx + 1}
+          {rowIdx + 1}
         </div>
 
-        ${columns.map((col, colIndex) => {
+        {columns.map((col, colIndex) => {
           const val = row.values[colIndex] ?? "";
           const isFocused = focusedCell?.rowId === row.rid && focusedCell?.colIndex === colIndex;
           const isEditing = editing?.rowId === row.rid && editing?.colIndex === colIndex;
 
-          const cellGroupTags = [];
+          const cellGroupTags: string[] = [];
           if (col.is_group && val) {
-            const seen = new Set();
+            const seen = new Set<string>();
             for (const part of splitGroupValuesCached(val, groupSeparator)) {
               const names = groupTagNamesMap.get(`${col.id}\u0000${part}`);
               if (!names) continue;
@@ -1319,7 +1438,7 @@ export function DataGrid({
               ? rowTagNames.join(" · ")
               : "";
 
-          const tooltipParts = [];
+          const tooltipParts: string[] = [];
           if (val) tooltipParts.push(val);
           if (col.is_group && cellGroupTags.length > 0) {
             tooltipParts.push(`分组标签：${cellGroupTags.join(" · ")}`);
@@ -1337,15 +1456,15 @@ export function DataGrid({
               colIndex <= normalizedRange.c2,
           );
 
-          return html`
+          return (
             <div
-              key=${col.id}
-              class=${`grid-cell ${isInCellRange ? "in-range" : ""} ${isFocused ? "focused" : ""} ${
+              key={col.id}
+              class={`grid-cell ${isInCellRange ? "in-range" : ""} ${isFocused ? "focused" : ""} ${
                 isEditing ? "editing" : ""
               } ${col.is_url ? "is-url" : ""}`}
-              style=${{ width: colWidths[colIndex] }}
-              title=${!isEditing && tooltipParts.length > 0 ? tooltipParts.join("\n") : undefined}
-              onMouseDown=${(e) => {
+              style={{ width: colWidths[colIndex] }}
+              title={!isEditing && tooltipParts.length > 0 ? tooltipParts.join("\n") : undefined}
+              onMouseDown={(e) => {
                 if (isEditing) return;
                 if (e.button === 0) {
                   scrollRef.current?.focus({ preventScroll: true });
@@ -1374,11 +1493,11 @@ export function DataGrid({
                   }
                 }
               }}
-              onMouseEnter=${(e) => {
+              onMouseEnter={(e) => {
                 if (!dragSelectRef.current || !(e.buttons & 1)) return;
                 dragApplyRef.current?.(rowIdx, colIndex);
               }}
-              onDblClick=${(e) => {
+              onDblClick={(e) => {
                 if (isEditing) return;
                 e.preventDefault();
                 if (col.is_url && val.trim().length > 0) {
@@ -1387,19 +1506,19 @@ export function DataGrid({
                   startEdit(row, colIndex);
                 }
               }}
-              onContextMenu=${(e) => {
+              onContextMenu={(e) => {
                 if (isEditing) return;
                 e.preventDefault();
                 onCellContextMenu(e, row, colIndex, col);
               }}
             >
-              ${isEditing
-                ? html`
+              {isEditing
+                ? (
                     <input
-                      ref=${editorRef}
+                      ref={editorRef}
                       class="cell-editor"
-                      value=${editing.draft}
-                      onInput=${(e) => {
+                      value={editing.draft}
+                      onInput={(e) => {
                         const draft = e.currentTarget.value;
                         setEditing((prev) => (prev ? { ...prev, draft } : null));
                         if (editing.isGroup) {
@@ -1407,10 +1526,10 @@ export function DataGrid({
                           setEditComboActiveIdx(-1);
                         }
                       }}
-                      onBlur=${() => {
+                      onBlur={() => {
                         void commitEdit();
                       }}
-                      onKeyDown=${(e) => {
+                      onKeyDown={(e) => {
                         if (isImeComposing(e)) return;
                         if (editing.isGroup && editComboOptions.length > 0 && e.key === "ArrowDown") {
                           e.preventDefault();
@@ -1445,53 +1564,53 @@ export function DataGrid({
                         }
                       }}
                     />
-                  `
-                : html`
-                    <${Fragment}>
-                      <span class=${`grid-cell-text ${val.trim() ? "has-value" : ""}`}>
-                        ${val}
+                  )
+                : (
+                    <Fragment>
+                      <span class={`grid-cell-text ${val.trim() ? "has-value" : ""}`}>
+                        {val}
                       </span>
-                      ${cellTagText && html`<span class="cell-tag-text">${cellTagText}</span>`}
-                      ${col.is_url &&
+                      {cellTagText && (<span class="cell-tag-text">{cellTagText}</span>)}
+                      {col.is_url &&
                       val.trim().length > 0 &&
-                      html`
+                      (
                         <button
                           type="button"
                           class="cell-url-btn"
-                          tabIndex=${-1}
+                          tabIndex={-1}
                           title="打开链接"
-                          onMouseDown=${(e) => e.stopPropagation()}
-                          onClick=${(e) => {
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
                             e.stopPropagation();
                             onOpenUrl(val.trim());
                           }}
                         >
-                          <${ExternalLink} size=${12} />
+                          <ExternalLink size={12} />
                         </button>
-                      `}
-                    <//>
-                  `}
+                      )}
+                    </Fragment>
+                  )}
             </div>
-          `;
+          );
         })}
       </div>
-    `);
+    ));
   }
 
-  return html`
+  return (
     <div
-      ref=${scrollRef}
-      class=${`grid-container ${showLines ? "show-lines" : ""} ${
+      ref={scrollRef}
+      class={`grid-container ${showLines ? "show-lines" : ""} ${
         totalWidth <= containerWidth ? "no-hscroll" : ""
       }`}
-      tabIndex=${0}
-      onScroll=${handleScroll}
-      onKeyDown=${handleGridKeyDown}
+      tabIndex={0}
+      onScroll={handleScroll}
+      onKeyDown={handleGridKeyDown}
     >
-      <div class="grid-canvas" style=${{ width: totalWidth }}>
-        <div class="grid-header" style=${{ width: totalWidth }}>
+      <div class="grid-canvas" style={{ width: totalWidth }}>
+        <div class="grid-header" style={{ width: totalWidth }}>
           <div class="grid-header-corner" />
-          ${columns.map((col, idx) => {
+          {columns.map((col, idx) => {
             const key = String(col.id);
             const rawFilter = columnFilters[key] ?? "";
             const isQuickCol =
@@ -1501,38 +1620,38 @@ export function DataGrid({
             const isEmptyActive = emptySet.has(col.id);
             const hasValue = displayFilter.length > 0;
 
-            return html`
+            return (
               <div
-                key=${col.id}
+                key={col.id}
                 class="grid-header-cell"
-                style=${{ width: colWidths[idx] }}
-                data-combo-col=${col.is_group ? col.id : undefined}
+                style={{ width: colWidths[idx] }}
+                data-combo-col={col.is_group ? col.id : undefined}
               >
                 <div class="header-filter-wrap">
                   <input
-                    ref=${(el) => {
+                    ref={(el) => {
                       if (el) filterInputRefs.current.set(col.id, el);
                       else filterInputRefs.current.delete(col.id);
                     }}
-                    class=${`header-filter-input ${hasValue && !isEmptyActive ? "active" : ""} ${
+                    class={`header-filter-input ${hasValue && !isEmptyActive ? "active" : ""} ${
                       col.is_group && !isEmptyActive ? "has-dropdown" : ""
                     }`}
-                    disabled=${isEmptyActive}
-                    value=${isEmptyActive ? "" : displayFilter}
-                    placeholder=${columnDisplayName(col)}
-                    onFocus=${(e) => {
+                    disabled={isEmptyActive}
+                    value={isEmptyActive ? "" : displayFilter}
+                    placeholder={columnDisplayName(col)}
+                    onFocus={(e) => {
                       if (col.is_group && !isEmptyActive) {
                         const wrap = e.currentTarget.parentElement;
                         if (wrap) openComboFor(col.id, wrap, !hasValue);
                       }
                     }}
-                    onClick=${(e) => {
+                    onClick={(e) => {
                       if (col.is_group && !isEmptyActive && openCombo?.columnId !== col.id) {
                         const wrap = e.currentTarget.parentElement;
                         if (wrap) openComboFor(col.id, wrap, !hasValue);
                       }
                     }}
-                    onInput=${(e) => {
+                    onInput={(e) => {
                       const value = e.currentTarget.value;
                       const wrap = e.currentTarget.parentElement;
                       onColumnFilterChange(col.id, value, false);
@@ -1540,7 +1659,7 @@ export function DataGrid({
                         openComboFor(col.id, wrap, false);
                       }
                     }}
-                    onKeyDown=${(e) => {
+                    onKeyDown={(e) => {
                       if (isImeComposing(e)) return;
                       const isThisComboOpen = col.is_group && openCombo?.columnId === col.id;
                       if (e.key === "ArrowDown" && col.is_group) {
@@ -1577,34 +1696,34 @@ export function DataGrid({
                       }
                     }}
                   />
-                  ${hasValue &&
+                  {hasValue &&
                   !isEmptyActive &&
-                  html`
+                  (
                     <button
                       type="button"
-                      class=${`header-inline-btn ${col.is_group ? "clear-shifted" : ""}`}
-                      tabIndex=${-1}
+                      class={`header-inline-btn ${col.is_group ? "clear-shifted" : ""}`}
+                      tabIndex={-1}
                       aria-label="清空"
-                      onClick=${() => {
+                      onClick={() => {
                         onColumnFilterChange(col.id, "", true);
                         setOpenCombo(null);
                       }}
                     >
-                      <${X} size=${12} />
+                      <X size={12} />
                     </button>
-                  `}
-                  ${col.is_group &&
+                  )}
+                  {col.is_group &&
                   !isEmptyActive &&
-                  html`
+                  (
                     <button
                       type="button"
-                      class=${`header-inline-btn header-combo-toggle ${
+                      class={`header-inline-btn header-combo-toggle ${
                         openCombo?.columnId === col.id ? "open" : ""
                       }`}
-                      tabIndex=${-1}
+                      tabIndex={-1}
                       aria-label="选择分组"
-                      onMouseDown=${(e) => e.preventDefault()}
-                      onClick=${(e) => {
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={(e) => {
                         if (openCombo?.columnId === col.id && openCombo.showAll) {
                           setOpenCombo(null);
                           return;
@@ -1613,16 +1732,16 @@ export function DataGrid({
                         if (wrap) openComboFor(col.id, wrap, true);
                       }}
                     >
-                      <${ChevronDown} size=${13} />
+                      <ChevronDown size={13} />
                     </button>
-                  `}
+                  )}
                 </div>
                 <button
                   type="button"
-                  class=${`header-empty-btn ${isEmptyActive ? "active" : ""}`}
-                  tabIndex=${-1}
-                  title=${isEmptyActive ? "已启用：仅显示本列为空的行（再次点击取消）" : "筛选本列为空的行"}
-                  onClick=${() => {
+                  class={`header-empty-btn ${isEmptyActive ? "active" : ""}`}
+                  tabIndex={-1}
+                  title={isEmptyActive ? "已启用：仅显示本列为空的行（再次点击取消）" : "筛选本列为空的行"}
+                  onClick={() => {
                     if (!isEmptyActive && openCombo?.columnId === col.id) {
                       setOpenCombo(null);
                     }
@@ -1631,42 +1750,42 @@ export function DataGrid({
                 >
                   ∅
                 </button>
-                ${idx < columns.length - 1 &&
-                html`
+                {idx < columns.length - 1 &&
+                (
                   <div
-                    class=${`col-resizer ${draggingCol === idx ? "dragging" : ""}`}
-                    onPointerDown=${(e) => handleResizePointerDown(idx, e)}
+                    class={`col-resizer ${draggingCol === idx ? "dragging" : ""}`}
+                    onPointerDown={(e) => handleResizePointerDown(idx, e)}
                   />
-                `}
+                )}
               </div>
-            `;
+            );
           })}
         </div>
 
-        <div class="grid-body" style=${{ height: totalHeight, width: totalWidth }}>
-          ${renderedRows}
+        <div class="grid-body" style={{ height: totalHeight, width: totalWidth }}>
+          {renderedRows}
         </div>
       </div>
 
-      ${openCombo &&
-      html`
+      {openCombo &&
+      (
         <div
-          ref=${comboRef}
+          ref={comboRef}
           class="combo-menu"
-          style=${{
+          style={{
             left: openCombo.left,
             top: openCombo.top,
             width: openCombo.width,
             maxHeight: openCombo.maxHeight,
           }}
         >
-          ${Boolean(columnFilters[String(openCombo.columnId)]) &&
-          html`
+          {Boolean(columnFilters[String(openCombo.columnId)]) &&
+          (<>
             <button
               type="button"
               class="combo-item combo-item-clear"
-              onMouseDown=${(e) => e.preventDefault()}
-              onClick=${() => {
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
                 onColumnFilterChange(openCombo.columnId, "", true);
                 setOpenCombo(null);
               }}
@@ -1674,74 +1793,74 @@ export function DataGrid({
               <span class="combo-item-label">全部（清空筛选）</span>
             </button>
             <div class="combo-divider" />
-          `}
-          ${comboOptions.length === 0
-            ? html`<div class="combo-empty">无匹配分组</div>`
+          </>)}
+          {comboOptions.length === 0
+            ? (<div class="combo-empty">无匹配分组</div>)
             : comboOptions.map((option, optIdx) => {
                 const isSelected = (columnFilters[String(openCombo.columnId)] ?? "") === option;
                 const isHighlighted = optIdx === comboActiveIdx;
-                return html`
+                return (
                   <button
-                    key=${option}
+                    key={option}
                     type="button"
-                    data-combo-idx=${optIdx}
-                    title=${option}
-                    class=${`combo-item ${isSelected ? "selected" : ""} ${
+                    data-combo-idx={optIdx}
+                    title={option}
+                    class={`combo-item ${isSelected ? "selected" : ""} ${
                       isHighlighted ? "highlighted" : ""
                     }`}
-                    onMouseEnter=${() => setComboActiveIdx(optIdx)}
-                    onMouseDown=${(e) => e.preventDefault()}
-                    onClick=${() => {
+                    onMouseEnter={() => setComboActiveIdx(optIdx)}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
                       onColumnFilterChange(openCombo.columnId, option, true);
                       setOpenCombo(null);
                     }}
                   >
-                    <span class="combo-item-label">${option}</span>
-                    ${isSelected && html`<span class="combo-item-check">✓</span>`}
+                    <span class="combo-item-label">{option}</span>
+                    {isSelected && (<span class="combo-item-check">✓</span>)}
                   </button>
-                `;
+                );
               })}
         </div>
-      `}
+      )}
 
-      ${editing?.isGroup &&
+      {editing?.isGroup &&
       editComboRect &&
       editComboOptions.length > 0 &&
-      html`
+      (
         <div
-          ref=${editComboRef}
+          ref={editComboRef}
           class="combo-menu"
-          style=${{
+          style={{
             left: editComboRect.left,
             top: editComboRect.top,
             width: editComboRect.width,
             maxHeight: editComboRect.maxHeight,
           }}
-          onMouseDown=${(e) => e.preventDefault()}
+          onMouseDown={(e) => e.preventDefault()}
         >
-          ${editComboOptions.map((option, optIdx) => {
+          {editComboOptions.map((option, optIdx) => {
             const isSelected = editing.draft === option;
             const isHighlighted = optIdx === editComboActiveIdx;
-            return html`
+            return (
               <button
-                key=${option}
+                key={option}
                 type="button"
-                data-edit-combo-idx=${optIdx}
-                title=${option}
-                class=${`combo-item ${isSelected ? "selected" : ""} ${
+                data-edit-combo-idx={optIdx}
+                title={option}
+                class={`combo-item ${isSelected ? "selected" : ""} ${
                   isHighlighted ? "highlighted" : ""
                 }`}
-                onMouseEnter=${() => setEditComboActiveIdx(optIdx)}
-                onMouseDown=${(e) => e.preventDefault()}
-                onClick=${() => void commitEdit(option)}
+                onMouseEnter={() => setEditComboActiveIdx(optIdx)}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => void commitEdit(option)}
               >
-                <span class="combo-item-label">${option}</span>
-                ${isSelected && html`<span class="combo-item-check">✓</span>`}
+                <span class="combo-item-label">{option}</span>
+                {isSelected && (<span class="combo-item-check">✓</span>)}
               </button>
-            `;
+            );
           })}
         </div>
-      `}
+      )}
     </div>
-  `;
+  );
 }

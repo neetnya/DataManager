@@ -29,17 +29,25 @@
 
 - `crates/datamanager-core/`：核心逻辑（数据库、查询、标签、CSV、本地备份与 WebDAV）
 - `src-tauri/`：桌面端入口与系统接口
-- `frontend/`：界面代码
+- `frontend/`：Vite + Preact + TypeScript 前端界面代码
 
 ## 环境要求（Windows）
 
 - Rust（stable，MSVC 工具链）
+- Node.js（>= 18）与 npm
 - Microsoft Edge WebView2 Runtime
 
 ## 构建与运行
 
 ```powershell
-# 运行
+# 首次拉取后安装前端依赖
+npm --prefix frontend install
+
+# 开发模式（推荐，自动启动 Vite 热重载 + Tauri 窗口）
+cargo tauri dev
+
+# 或手动构建前端后直接通过 cargo 运行 / 打包
+npm --prefix frontend run build
 cargo run
 
 # 编译便携版可执行文件（输出至 target/release/datamanager-app.exe）
@@ -49,7 +57,7 @@ cargo build --release
 cargo test -p datamanager-core
 ```
 
-如需生成安装包，可安装 `tauri-cli` 后执行 `cargo tauri build`。
+如需生成安装包，可安装 `tauri-cli` 后执行 `cargo tauri build`（会自动执行 `npm --prefix frontend run build`）。
 
 ## 数据文件
 
