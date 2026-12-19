@@ -664,3 +664,55 @@ fn python_migrator_handles_duplicate_tags_whitespace_and_col_collision() {
     assert_eq!(group_tags.len(), 1);
     assert_eq!(group_tags[0].group_value, "组一");
 }
+
+#[test]
+fn quick_query_clipboard_value_filter() {
+    use datamanager_core::rows::should_copy_quick_query_value;
+
+    for skipped in [
+        "",
+        "   ",
+        "\t\r\n",
+        "null",
+        "NULL",
+        " Null ",
+        "none",
+        "None",
+        "nil",
+        "undefined",
+        "n/a",
+        "N/A",
+        "na",
+        "NA",
+        "无",
+        " 空 ",
+        "/",
+        "\\",
+        "//",
+        "\\\\",
+        "/ \\",
+        " / / ",
+    ] {
+        assert!(
+            !should_copy_quick_query_value(skipped),
+            "expected skipped for {skipped:?}"
+        );
+    }
+
+    for copied in [
+        "0",
+        "abc",
+        "a/b",
+        "工作 / 常用",
+        "https://example.com",
+        "\\\\server\\share",
+        "nullify",
+        "空值测试",
+        "-",
+    ] {
+        assert!(
+            should_copy_quick_query_value(copied),
+            "expected copied for {copied:?}"
+        );
+    }
+}

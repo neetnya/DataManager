@@ -659,3 +659,29 @@ pub fn quick_query(
 
     Ok(QuickQueryResult::None)
 }
+
+/// 判断快捷查询精确命中后的结果值是否需要写入剪贴板。
+/// 空字符串、纯空白、常见表示空的占位文本（如 null/none/nil/undefined/n/a/na/无/空）
+/// 以及仅由斜杠/反斜杠（可夹杂空白）组成的内容均不写入剪贴板。
+pub fn should_copy_quick_query_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "null" | "none" | "nil" | "undefined" | "n/a" | "na" | "无" | "空"
+    ) {
+        return false;
+    }
+
+    if trimmed
+        .chars()
+        .all(|c| c == '/' || c == '\\' || c.is_whitespace())
+    {
+        return false;
+    }
+
+    true
+}

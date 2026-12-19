@@ -298,9 +298,11 @@ fn quick_query(
         ..
     } = result
     {
-        app.clipboard()
-            .write_text(clipboard_value.clone())
-            .map_err(|e| format!("写回剪贴板失败：{e}"))?;
+        if rows::should_copy_quick_query_value(clipboard_value) {
+            app.clipboard()
+                .write_text(clipboard_value.clone())
+                .map_err(|e| format!("写回剪贴板失败：{e}"))?;
+        }
     }
     Ok(result)
 }
