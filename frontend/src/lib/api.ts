@@ -38,6 +38,7 @@ export function emptyQuerySpec(): QuerySpec {
   return {
     column_filters: {},
     empty_columns: [],
+    non_empty_columns: [],
     tag_filter: null,
     quick_filter_column_id: null,
     quick_filter_text: null,
@@ -54,6 +55,7 @@ export function hasAnyFilter(spec: QuerySpec): boolean {
     return true;
   }
   if (spec.empty_columns.length > 0) return true;
+  if (spec.non_empty_columns.length > 0) return true;
   return Object.values(spec.column_filters).some((v) => v.length > 0);
 }
 

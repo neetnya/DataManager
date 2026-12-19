@@ -679,14 +679,22 @@ export default function App() {
   const handleToggleEmptyColumn = useCallback(
     (columnId: number) => {
       const prev = specRef.current;
-      const exists = prev.empty_columns.includes(columnId);
-      const nextEmpty = exists
-        ? prev.empty_columns.filter((id) => id !== columnId)
-        : [...prev.empty_columns, columnId];
+      const inEmpty = prev.empty_columns.includes(columnId);
+      const inNonEmpty = prev.non_empty_columns.includes(columnId);
+      let nextEmpty = prev.empty_columns.filter((id) => id !== columnId);
+      let nextNonEmpty = prev.non_empty_columns.filter((id) => id !== columnId);
       const nextFilters = { ...prev.column_filters };
       let nextQuickCol = prev.quick_filter_column_id;
       let nextQuickText = prev.quick_filter_text;
-      if (!exists) {
+
+      if (inEmpty) {
+        // 仅看为空 -> 仅看非空
+        nextNonEmpty = [...nextNonEmpty, columnId];
+      } else if (inNonEmpty) {
+        // 仅看非空 -> 取消筛选
+      } else {
+        // 未启用 -> 仅看为空（互斥清除该列文本/快捷筛选）
+        nextEmpty = [...nextEmpty, columnId];
         delete nextFilters[String(columnId)];
         if (nextQuickCol === columnId) {
           nextQuickCol = null;
@@ -697,6 +705,7 @@ export default function App() {
         {
           ...prev,
           empty_columns: nextEmpty,
+          non_empty_columns: nextNonEmpty,
           column_filters: nextFilters,
           quick_filter_column_id: nextQuickCol,
           quick_filter_text: nextQuickText,
@@ -1480,6 +1489,7 @@ export default function App() {
                       groupSeparator={activeGridConfig.group_separator}
                       columnFilters={spec.column_filters}
                       emptyColumns={spec.empty_columns}
+                      nonEmptyColumns={spec.non_empty_columns}
                       quickFilterColumnId={spec.quick_filter_column_id}
                       quickFilterText={spec.quick_filter_text ?? ""}
                       groupCandidates={view.group_candidates}

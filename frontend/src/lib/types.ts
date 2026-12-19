@@ -124,6 +124,7 @@ export interface TagSummary {
 export interface QuerySpec {
   column_filters: Record<string, string>;
   empty_columns: number[];
+  non_empty_columns: number[];
   tag_filter: string | null;
   quick_filter_column_id: number | null;
   quick_filter_text: string | null;

@@ -716,3 +716,48 @@ fn quick_query_clipboard_value_filter() {
         );
     }
 }
+
+#[test]
+fn empty_and_non_empty_column_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path());
+    let db = Database::open(&paths.database_file).unwrap();
+
+    let t = create_table(&db, "空值筛选测试").unwrap();
+    let c0 = add_column(
+        &db,
+        t.id,
+        &datamanager_core::models::NewColumnInput {
+            is_quick: false,
+            is_queried: false,
+            is_unique: false,
+            is_group: false,
+            is_sort: false,
+            is_url: false,
+            sort_desc: false,
+        },
+    )
+    .unwrap();
+    let t = load_table(db.conn(), t.id).unwrap();
+
+    let r_empty = insert_row(&db, &t, &["".into()]).unwrap();
+    let r_spaces = insert_row(&db, &t, &["   ".into()]).unwrap();
+    let r_val1 = insert_row(&db, &t, &["hello".into()]).unwrap();
+    let r_val2 = insert_row(&db, &t, &[" world ".into()]).unwrap();
+
+    let mut empty_spec = QuerySpec::default();
+    empty_spec.empty_columns.insert(c0.id);
+    assert!(empty_spec.has_any_filter());
+    let empty_view = load_table_view(db.conn(), &t, &empty_spec, "", true).unwrap();
+    assert!(empty_view.filtered);
+    let empty_ids: Vec<i64> = empty_view.rows.iter().map(|r| r.rid).collect();
+    assert_eq!(empty_ids, vec![r_empty, r_spaces]);
+
+    let mut non_empty_spec = QuerySpec::default();
+    non_empty_spec.non_empty_columns.insert(c0.id);
+    assert!(non_empty_spec.has_any_filter());
+    let non_empty_view = load_table_view(db.conn(), &t, &non_empty_spec, "", true).unwrap();
+    assert!(non_empty_view.filtered);
+    let non_empty_ids: Vec<i64> = non_empty_view.rows.iter().map(|r| r.rid).collect();
+    assert_eq!(non_empty_ids, vec![r_val1, r_val2]);
+}

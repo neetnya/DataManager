@@ -37,6 +37,7 @@ export interface DataGridProps {
   groupSeparator: string;
   columnFilters: Record<string, string>;
   emptyColumns: number[];
+  nonEmptyColumns: number[];
   quickFilterColumnId: number | null;
   quickFilterText: string;
   groupCandidates: Record<string, string[]>;
@@ -329,6 +330,7 @@ export function DataGrid({
   groupSeparator,
   columnFilters,
   emptyColumns,
+  nonEmptyColumns,
   quickFilterColumnId,
   quickFilterText,
   groupCandidates,
@@ -536,6 +538,7 @@ export function DataGrid({
   );
 
   const emptySet = useMemo(() => new Set(emptyColumns), [emptyColumns]);
+  const nonEmptySet = useMemo(() => new Set(nonEmptyColumns), [nonEmptyColumns]);
   const tagNameMap = useMemo(() => {
     const m = new Map<number, string>();
     for (const t of tags) m.set(t.id, t.name);
@@ -1618,6 +1621,7 @@ export function DataGrid({
               Boolean(quickFilterText && quickFilterText.length > 0);
             const displayFilter = rawFilter || (isQuickCol ? (quickFilterText ?? "") : "");
             const isEmptyActive = emptySet.has(col.id);
+            const isNonEmptyActive = !isEmptyActive && nonEmptySet.has(col.id);
             const hasValue = displayFilter.length > 0;
 
             return (
@@ -1738,17 +1742,25 @@ export function DataGrid({
                 </div>
                 <button
                   type="button"
-                  class={`header-empty-btn ${isEmptyActive ? "active" : ""}`}
+                  class={`header-empty-btn ${
+                    isEmptyActive ? "active" : isNonEmptyActive ? "active non-empty" : ""
+                  }`}
                   tabIndex={-1}
-                  title={isEmptyActive ? "已启用：仅显示本列为空的行（再次点击取消）" : "筛选本列为空的行"}
+                  title={
+                    isEmptyActive
+                      ? "已启用：仅显示本列为空的行（点击切换为仅看非空）"
+                      : isNonEmptyActive
+                        ? "已启用：仅显示本列非空的行（再次点击取消）"
+                        : "筛选本列为空的行（再点切换为仅看非空）"
+                  }
                   onClick={() => {
-                    if (!isEmptyActive && openCombo?.columnId === col.id) {
+                    if (!isEmptyActive && !isNonEmptyActive && openCombo?.columnId === col.id) {
                       setOpenCombo(null);
                     }
                     onToggleEmptyColumn(col.id);
                   }}
                 >
-                  ∅
+                  {isNonEmptyActive ? "≠∅" : "∅"}
                 </button>
                 {idx < columns.length - 1 &&
                 (

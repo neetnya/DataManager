@@ -129,6 +129,8 @@ pub struct QuerySpec {
     pub column_filters: HashMap<i64, String>,
     /// 需要筛选“为空（NULL 或空/纯空白）”的列 id 集合
     pub empty_columns: HashSet<i64>,
+    /// 需要筛选“非空（非 NULL 且非纯空白）”的列 id 集合
+    pub non_empty_columns: HashSet<i64>,
     /// 精确匹配的标签名
     pub tag_filter: Option<String>,
     /// 快捷查询模糊命中后附加的筛选条件
@@ -145,6 +147,7 @@ impl QuerySpec {
                     .as_deref()
                     .is_some_and(|s| !s.is_empty()))
             || !self.empty_columns.is_empty()
+            || !self.non_empty_columns.is_empty()
             || self.column_filters.values().any(|v| !v.is_empty())
     }
 }

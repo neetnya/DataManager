@@ -59,6 +59,9 @@ fn build_where(
         if spec.empty_columns.contains(&col.id) {
             let ident = quote_ident(&col.col_name);
             clauses.push(format!("({ident} IS NULL OR TRIM({ident}) = '')"));
+        } else if spec.non_empty_columns.contains(&col.id) {
+            let ident = quote_ident(&col.col_name);
+            clauses.push(format!("({ident} IS NOT NULL AND TRIM({ident}) != '')"));
         }
     }
 

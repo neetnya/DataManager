@@ -568,6 +568,14 @@ button:disabled {
   font-weight: 600;
 }
 
+.header-empty-btn.non-empty {
+  width: auto;
+  min-width: 24px;
+  padding: 0 3px;
+  font-size: 11px;
+  letter-spacing: -0.5px;
+}
+
 .col-resizer {
   position: absolute;
   top: 0;
