@@ -134,7 +134,6 @@ export function RowEditorModal({
     try {
       await onSubmit(values);
       if (keepOpen && !isEdit) {
-        setValues(columns.map(() => ""));
         setAddedCount((c) => c + 1);
         window.requestAnimationFrame(() => firstRef.current?.focus());
       } else {
